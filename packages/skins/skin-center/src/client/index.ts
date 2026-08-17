@@ -16,6 +16,7 @@ import { SkinCenterSection, type SkinCenterInjected } from './SkinCenter.tsx'
 import { BackgroundController, SKIN_BACKGROUND_NS } from './background.ts'
 import { en, zh, type SkinCenterKey } from './locales.ts'
 import { TryOnController } from './try-on.ts'
+import { UserSkinController, type UserSkinsHandle } from './user-skins.ts'
 
 export type { SkinCenterComponentProps, SkinCenterInjected } from './SkinCenter.tsx'
 export { TryOnController } from './try-on.ts'
@@ -74,6 +75,9 @@ export function apply(ctx: ClientContext): void {
   const background = new BackgroundController(backgroundScope)
   // Tear the blur element + observer down when this plugin's fiber goes away.
   ctx.effect(() => () => background.dispose(), 'ui-skin-center: background dispose')
+  // User-defined skins ledger (localStorage-backed), also torn down on dispose.
+  const userSkins = new UserSkinController()
+  ctx.effect(() => () => userSkins.dispose(), 'ui-skin-center: user-skins dispose')
   const injected = (): SkinCenterInjected => ({
     controller,
     theme: {
@@ -81,20 +85,26 @@ export function apply(ctx: ClientContext): void {
       subscribe: listener => ctx.on('theme/change', listener),
       setTheme: id => theme.setTheme(id),
     },
+    userSkins: {
+      skins: () => userSkins.skins(),
+      activeId: () => userSkins.activeId(),
+      subscribe: listener => userSkins.subscribe(listener),
+      newSkin: () => userSkins.newSkin(),
+      save: skin => userSkins.save(skin),
+      remove: id => userSkins.remove(id),
+      apply: id => userSkins.apply(id),
+      dispose: () => userSkins.dispose(),
+    },
     background: {
       enabled: () => background.enabled(),
       setEnabled: value => background.setEnabled(value),
       opacity: () => background.opacity(),
       blurEmpty: () => background.blurEmpty(),
       blurContent: () => background.blurContent(),
-      wallpaper: () => background.wallpaper(),
-      wallpaperFit: () => background.wallpaperFit(),
       subscribe: listener => background.subscribe(listener),
       set: opacity => background.set(opacity),
       setBlurEmpty: value => background.setBlurEmpty(value),
       setBlurContent: value => background.setBlurContent(value),
-      setWallpaper: url => background.setWallpaper(url),
-      setWallpaperFit: fit => background.setWallpaperFit(fit),
       dispose: () => background.dispose(),
     },
   })

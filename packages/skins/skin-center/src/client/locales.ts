@@ -45,6 +45,24 @@ export type SkinCenterKey =
   | 'wallpaperFitStretch'
   | 'wallpaperHint'
   | 'wallpaperError'
+  | 'mySkins'
+  | 'addSkin'
+  | 'skinName'
+  | 'fontFamily'
+  | 'fontDefault'
+  | 'fontSans'
+  | 'fontSerif'
+  | 'fontMono'
+  | 'fontSize'
+  | 'brandColor'
+  | 'textColor'
+  | 'save'
+  | 'cancel'
+  | 'edit'
+  | 'delete'
+  | 'applied'
+  | 'userSkinTagline'
+  | 'userSkinsHint'
 
 export const en: Record<SkinCenterKey, string> = {
   title: 'Skin Center',
@@ -86,6 +104,24 @@ export const en: Record<SkinCenterKey, string> = {
   wallpaperFitStretch: 'Stretch',
   wallpaperHint: 'Set a local image as the page wallpaper. The occlusion slider above also darkens it. The image stays on this device only.',
   wallpaperError: 'Could not load that image — use a smaller PNG / JPEG / WebP file.',
+  mySkins: 'My skins',
+  addSkin: 'Add a skin',
+  skinName: 'Name',
+  fontFamily: 'Font family',
+  fontDefault: 'Default (follow theme)',
+  fontSans: 'Sans-serif',
+  fontSerif: 'Serif',
+  fontMono: 'Monospace',
+  fontSize: 'Base font size',
+  brandColor: 'Accent color',
+  textColor: 'Primary text',
+  save: 'Save',
+  cancel: 'Cancel',
+  edit: 'Edit',
+  delete: 'Delete',
+  applied: 'Applied',
+  userSkinTagline: 'Your custom skin — wallpaper, font and colors. Only on this device.',
+  userSkinsHint: 'A custom skin shows a local wallpaper behind translucent panels. When applied it replaces the preset look; delete removes it from the list.',
 }
 
 export const zh: Record<SkinCenterKey, string> = {
@@ -128,4 +164,22 @@ export const zh: Record<SkinCenterKey, string> = {
   wallpaperFitStretch: '拉伸',
   wallpaperHint: '选择本地图片作为页面壁纸；上面的背景遮挡同样会压在壁纸上。图片仅保存在本机。',
   wallpaperError: '无法加载该图片——请换一张较小的 PNG / JPEG / WebP 文件。',
+  mySkins: '我的皮肤',
+  addSkin: '添加新皮肤',
+  skinName: '名称',
+  fontFamily: '字体',
+  fontDefault: '默认（跟随主题）',
+  fontSans: '无衬线',
+  fontSerif: '衬线',
+  fontMono: '等宽',
+  fontSize: '基准字号',
+  brandColor: '强调色',
+  textColor: '主文字色',
+  save: '保存',
+  cancel: '取消',
+  edit: '编辑',
+  delete: '删除',
+  applied: '已应用',
+  userSkinTagline: '你的自定义皮肤——壁纸、字体与配色。仅保存在本机。',
+  userSkinsHint: '自建皮肤会在半透明面板后显示本地壁纸；应用后替换当前外观，删除则从列表移除。',
 }

@@ -14,9 +14,9 @@ import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots
 import type { ThemeSnapshot } from '@deepseek-ai/dsh-client-ui-theme/client'
 import { SKIN_CENTER_ENTRIES, type SkinCenterEntry } from './generated/skins.ts'
 import { manifestHasSkin } from './manifest.ts'
-import type { SkinBackgroundHandle, WallpaperFit } from './background.ts'
-import { WALLPAPER_FITS } from './background.ts'
+import type { SkinBackgroundHandle } from './background.ts'
 import { activeSkinEntry, TryOnController } from './try-on.ts'
+import type { UserSkin, UserSkinsHandle, WallpaperFit } from './user-skins.ts'
 import css from './skin-center.module.css'
 
 /** Business face the skin-center apply() injects into the card. */
@@ -27,6 +27,8 @@ export interface SkinCenterInjected {
     subscribe(listener: () => void): () => void
     setTheme(id: 'light' | 'dark'): void
   }
+  /** User-defined skins ledger (create / edit / delete / apply). */
+  userSkins: UserSkinsHandle
   /** Background occluder over the shared skin-background namespace. */
   background: SkinBackgroundHandle
 }
@@ -41,6 +43,9 @@ const OFFICIAL = 'official'
 /** Skin ids that read the background-scrim variable and paint a backdrop. */
 const BACKDROP_SKIN_IDS = new Set(['blue-fantasy', 'whale-song', 'whale-mom'])
 
+/** Wallpaper fit modes, in menu order (mirrors the user-skin model). */
+const WALLPAPER_FITS: WallpaperFit[] = ['cover', 'contain', 'repeat', 'stretch']
+
 /**
  * Render the skin-center card: a static header naming the plugin, with the
  * always-visible skin list (official default + every installed skin; try-on /
@@ -48,14 +53,14 @@ const BACKDROP_SKIN_IDS = new Set(['blue-fantasy', 'whale-song', 'whale-mom'])
  * @param props - card props.
  * @returns the plugin card.
  */
-export function SkinCenter({ t, controller, theme, background }: SkinCenterComponentProps) {
+export function SkinCenter({ t, controller, theme, userSkins, background }: SkinCenterComponentProps) {
   const snapshot = useSyncExternalStore(theme.subscribe, theme.getTheme)
   const enabled = useSyncExternalStore(background.subscribe, background.enabled)
   const opacity = useSyncExternalStore(background.subscribe, background.opacity)
   const blurEmpty = useSyncExternalStore(background.subscribe, background.blurEmpty)
   const blurContent = useSyncExternalStore(background.subscribe, background.blurContent)
-  const wallpaper = useSyncExternalStore(background.subscribe, background.wallpaper)
-  const wallpaperFit = useSyncExternalStore(background.subscribe, background.wallpaperFit)
+  const userSkinsList = useSyncExternalStore(userSkins.subscribe, userSkins.skins)
+  const activeUserSkinId = useSyncExternalStore(userSkins.subscribe, userSkins.activeId)
   const activePackage = activeSkinEntry()?.package
   const activeId = activeSkinEntry()?.id
   const backdropActive = activeId !== undefined && BACKDROP_SKIN_IDS.has(activeId)
@@ -73,28 +78,30 @@ export function SkinCenter({ t, controller, theme, background }: SkinCenterCompo
   // invalidates older completions so a slow bundle can never overwrite the
   // UI state chosen by a newer click.
   const tryOnRequest = useRef(0)
-  // Hidden file input that drives "choose wallpaper".
+  // The user skin currently in the editor (null = editor closed).
+  const [draft, setDraft] = useState<UserSkin | null>(null)
+  // Hidden file input that drives the draft's wallpaper picker.
   const wallpaperInput = useRef<HTMLInputElement | null>(null)
   useEffect(() => {
     mounted.current = true
     return () => { mounted.current = false }
   }, [])
 
-  /** Read a locally chosen image into a base64 data URL and apply it. */
-  const onPickWallpaper = (file: File): void => {
+  /** Read a locally chosen image into a base64 data URL for the draft. */
+  const pickDraftWallpaper = (file: File): void => {
+    if (draft === null) return
     setError(null)
     if (!file.type.startsWith('image/')) {
       setError(t('wallpaperError'))
       return
     }
-    // Cap the embedded image so the localStorage record stays reasonable.
     if (file.size > 6 * 1024 * 1024) {
       setError(t('wallpaperError'))
       return
     }
     const reader = new FileReader()
     reader.onload = () => {
-      if (typeof reader.result === 'string') background.setWallpaper(reader.result)
+      if (typeof reader.result === 'string') setDraft({ ...draft, wallpaper: reader.result })
     }
     reader.onerror = () => setError(t('wallpaperError'))
     reader.readAsDataURL(file)
@@ -440,69 +447,202 @@ export function SkinCenter({ t, controller, theme, background }: SkinCenterCompo
                     </p>
                   </div>
 
-                  <div className={css.wallpaperRow}>
-                    <div className={css.wallpaperHead}>
-                      <span className={css.backgroundLabel}>{t('customWallpaper')}</span>
-                      {wallpaper !== ''
-                        ? <span className={css.wallpaperStatus}>{t('wallpaperFit')}</span>
-                        : null}
-                    </div>
-                    <div className={css.wallpaperTools}>
-                      {wallpaper !== ''
-                        && (
-                          <span
-                            className={css.wallpaperPreview}
-                            style={{ backgroundImage: `url(${wallpaper})` }}
-                            aria-hidden="true"
-                          />
-                        )}
-                      <input
-                        ref={wallpaperInput}
-                        type="file"
-                        accept="image/png,image/jpeg,image/webp,image/gif"
-                        style={{ display: 'none' }}
-                        aria-hidden="true"
-                        tabIndex={-1}
-                        onChange={(event) => {
-                          const file = event.target.files?.[0]
-                          if (file !== undefined) onPickWallpaper(file)
-                          event.target.value = ''
-                        }}
-                      />
-                      <button type="button" className={css.button} onClick={() => { wallpaperInput.current?.click() }}>
-                        {t('wallpaperPick')}
-                      </button>
+                  <div className={css.userSkinsSection}>
+                    <div className={css.userSkinsHead}>
+                      <span className={css.backgroundLabel}>{t('mySkins')}</span>
                       <button
                         type="button"
-                        className={`${css.button} ${css.buttonGhost}`}
-                        disabled={wallpaper === ''}
-                        onClick={() => { background.setWallpaper(null) }}
+                        className={`${css.button} ${css.buttonPrimary}`}
+                        onClick={() => { setDraft(userSkins.newSkin()) }}
                       >
-                        {t('wallpaperRemove')}
+                        {t('addSkin')}
                       </button>
                     </div>
-                    <div className={css.themeRow}>
-                      <span className={css.themeLabel}>{t('wallpaperFit')}</span>
-                      {WALLPAPER_FITS.map(fit => {
-                        const labelKey: 'wallpaperFitCover' | 'wallpaperFitContain' | 'wallpaperFitRepeat' | 'wallpaperFitStretch' =
-                          fit === 'cover' ? 'wallpaperFitCover'
-                            : fit === 'contain' ? 'wallpaperFitContain'
-                              : fit === 'repeat' ? 'wallpaperFitRepeat'
-                                : 'wallpaperFitStretch'
-                        return (
-                          <button
-                            key={fit}
-                            type="button"
-                            className={`${css.themeButton} ${wallpaperFit === fit ? css.themeButtonActive : ''}`}
-                            disabled={wallpaper === ''}
-                            onClick={() => { background.setWallpaperFit(fit) }}
+
+                    {draft !== null && (
+                      <div className={css.editorCard}>
+                        <div className={css.editorField}>
+                          <label className={css.themeLabel} htmlFor="user-skin-name">{t('skinName')}</label>
+                          <input
+                            id="user-skin-name"
+                            className={css.textInput}
+                            type="text"
+                            value={draft.name}
+                            onChange={(event) => { setDraft({ ...draft, name: event.target.value }) }}
+                          />
+                        </div>
+
+                        <div className={css.editorField}>
+                          <span className={css.themeLabel}>{t('wallpaperPick')}</span>
+                          <div className={css.wallpaperTools}>
+                            {draft.wallpaper !== ''
+                              && (
+                                <span
+                                  className={css.wallpaperPreview}
+                                  style={{ backgroundImage: `url(${draft.wallpaper})` }}
+                                  aria-hidden="true"
+                                />
+                              )}
+                            <input
+                              ref={wallpaperInput}
+                              type="file"
+                              accept="image/png,image/jpeg,image/webp,image/gif"
+                              style={{ display: 'none' }}
+                              aria-hidden="true"
+                              tabIndex={-1}
+                              onChange={(event) => {
+                                const file = event.target.files?.[0]
+                                if (file !== undefined) pickDraftWallpaper(file)
+                                event.target.value = ''
+                              }}
+                            />
+                            <button type="button" className={css.button} onClick={() => { wallpaperInput.current?.click() }}>
+                              {t('wallpaperPick')}
+                            </button>
+                            <button
+                              type="button"
+                              className={`${css.button} ${css.buttonGhost}`}
+                              disabled={draft.wallpaper === ''}
+                              onClick={() => { setDraft({ ...draft, wallpaper: '' }) }}
+                            >
+                              {t('wallpaperRemove')}
+                            </button>
+                          </div>
+                          <div className={css.themeRow}>
+                            <span className={css.themeLabel}>{t('wallpaperFit')}</span>
+                            {WALLPAPER_FITS.map(fit => {
+                              const labelKey: 'wallpaperFitCover' | 'wallpaperFitContain' | 'wallpaperFitRepeat' | 'wallpaperFitStretch' =
+                                fit === 'cover' ? 'wallpaperFitCover'
+                                  : fit === 'contain' ? 'wallpaperFitContain'
+                                    : fit === 'repeat' ? 'wallpaperFitRepeat'
+                                      : 'wallpaperFitStretch'
+                              return (
+                                <button
+                                  key={fit}
+                                  type="button"
+                                  className={`${css.themeButton} ${draft.fit === fit ? css.themeButtonActive : ''}`}
+                                  onClick={() => { setDraft({ ...draft, fit }) }}
+                                >
+                                  {t(labelKey)}
+                                </button>
+                              )
+                            })}
+                          </div>
+                        </div>
+
+                        <div className={css.editorField}>
+                          <label className={css.themeLabel} htmlFor="user-skin-font">{t('fontFamily')}</label>
+                          <select
+                            id="user-skin-font"
+                            className={css.textInput}
+                            value={draft.fontFamily}
+                            onChange={(event) => {
+                              setDraft({ ...draft, fontFamily: event.target.value as UserSkin['fontFamily'] })
+                            }}
                           >
-                            {t(labelKey)}
+                            <option value="default">{t('fontDefault')}</option>
+                            <option value="sans">{t('fontSans')}</option>
+                            <option value="serif">{t('fontSerif')}</option>
+                            <option value="mono">{t('fontMono')}</option>
+                          </select>
+                        </div>
+
+                        <div className={css.editorField}>
+                          <div className={css.backgroundHead}>
+                            <span className={css.themeLabel}>{t('fontSize')}</span>
+                            <span className={css.backgroundValue}>
+                              {draft.fontSize > 0 ? `${draft.fontSize}px` : t('fontDefault')}
+                            </span>
+                          </div>
+                          <input
+                            className={css.backgroundRange}
+                            type="range"
+                            min="12"
+                            max="20"
+                            step="1"
+                            value={draft.fontSize > 0 ? draft.fontSize : 14}
+                            aria-label={t('fontSize')}
+                            onChange={(event) => { setDraft({ ...draft, fontSize: Number(event.target.value) }) }}
+                          />
+                        </div>
+
+                        <div className={css.editorColors}>
+                          <div className={css.editorField}>
+                            <span className={css.themeLabel}>{t('brandColor')}</span>
+                            <input
+                              className={css.colorInput}
+                              type="color"
+                              value={draft.brand}
+                              aria-label={t('brandColor')}
+                              onChange={(event) => { setDraft({ ...draft, brand: event.target.value }) }}
+                            />
+                          </div>
+                          <div className={css.editorField}>
+                            <span className={css.themeLabel}>{t('textColor')}</span>
+                            <input
+                              className={css.colorInput}
+                              type="color"
+                              value={draft.text !== '' ? draft.text : '#1d2539'}
+                              aria-label={t('textColor')}
+                              onChange={(event) => { setDraft({ ...draft, text: event.target.value }) }}
+                            />
+                          </div>
+                        </div>
+
+                        <div className={css.actions}>
+                          <button
+                            type="button"
+                            className={`${css.button} ${css.buttonPrimary}`}
+                            disabled={draft.name.trim() === ''}
+                            onClick={() => { userSkins.save(draft); setDraft(null) }}
+                          >
+                            {t('save')}
                           </button>
-                        )
-                      })}
-                    </div>
-                    <p className={css.backgroundHint}>{t('wallpaperHint')}</p>
+                          <button type="button" className={css.button} onClick={() => { setDraft(null) }}>
+                            {t('cancel')}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {userSkinsList.length > 0 && (
+                      <div className={css.list}>
+                        {userSkinsList.map(skin => {
+                          const isActive = skin.id === activeUserSkinId
+                          return (
+                            <div className={css.card} key={skin.id}>
+                              <div className={css.cardHead}>
+                                <span className={css.swatch} style={{ background: skin.brand }} aria-hidden="true" />
+                                <span className={css.cardName} title={skin.name}>{skin.name}</span>
+                                {isActive && <span className={`${css.badge} ${css.badgeActive}`}>{t('active')}</span>}
+                              </div>
+                              <div className={css.cardTagline} title={t('userSkinTagline')}>{t('userSkinTagline')}</div>
+                              <div className={css.actions}>
+                                <button
+                                  type="button"
+                                  className={`${css.button} ${css.buttonPrimary}`}
+                                  onClick={() => { userSkins.apply(isActive ? null : skin.id) }}
+                                >
+                                  {isActive ? t('applied') : t('apply')}
+                                </button>
+                                <button type="button" className={css.button} onClick={() => { setDraft({ ...skin }) }}>
+                                  {t('edit')}
+                                </button>
+                                <button
+                                  type="button"
+                                  className={`${css.button} ${css.dangerButton}`}
+                                  onClick={() => { userSkins.remove(skin.id) }}
+                                >
+                                  {t('delete')}
+                                </button>
+                              </div>
+                            </div>
+                          )
+                        })}
+                      </div>
+                    )}
+
+                    <p className={css.backgroundHint}>{t('userSkinsHint')}</p>
                   </div>
 
 
@@ -581,10 +721,16 @@ export type SkinCenterSectionProps =
 
 /** Render the skin-center card as a first-level settings page. */
 export function SkinCenterSection(props: SkinCenterSectionProps): ReactNode {
-  const { t, controller, theme, background } = props
+  const { t, controller, theme, userSkins, background } = props
   return (
     <ul className={css.sectionList}>
-      <SkinCenter t={t} controller={controller} theme={theme} background={background} />
+      <SkinCenter
+        t={t}
+        controller={controller}
+        theme={theme}
+        userSkins={userSkins}
+        background={background}
+      />
     </ul>
   )
 }

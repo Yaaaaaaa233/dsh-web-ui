@@ -474,6 +474,72 @@ body[data-dsh-skin-center] .wallpaperPreview {
   background-position: center;
 }
 
+body[data-dsh-skin-center] .userSkinsSection {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 0;
+}
+
+body[data-dsh-skin-center] .userSkinsHead {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+body[data-dsh-skin-center] .editorCard {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--dsw-alias-border-l1, #e2e8f0);
+  background: var(--dsw-alias-bg-layer-2, #ffffff);
+}
+
+body[data-dsh-skin-center] .editorField {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+body[data-dsh-skin-center] .editorColors {
+  display: flex;
+  align-items: flex-end;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+body[data-dsh-skin-center] .textInput {
+  font-size: 13px;
+  line-height: 1.4;
+  padding: 6px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--dsw-alias-border-l3, #cbd5e1);
+  background: var(--dsw-alias-bg-layer-2, #ffffff);
+  color: var(--dsw-alias-label-primary, #172a45);
+}
+
+body[data-dsh-skin-center] .textInput:focus-visible {
+  outline: 2px solid var(--dsw-alias-brand-primary, #2b7cd9);
+  outline-offset: 1px;
+}
+
+body[data-dsh-skin-center] .colorInput {
+  width: 44px;
+  height: 28px;
+  padding: 0;
+  border-radius: 6px;
+  border: 1px solid var(--dsw-alias-border-l3, #cbd5e1);
+  background: transparent;
+  cursor: pointer;
+}
+
+body[data-dsh-skin-center] .dangerButton:hover:not(:disabled) {
+  border-color: var(--dsw-alias-state-error-primary, #b42318);
+  color: var(--dsw-alias-state-error-primary, #b42318);
+}
+
 /* Respect users who disable motion: no transitioned state changes. */
 @media (prefers-reduced-motion: reduce) {
   body[data-dsh-skin-center] .pluginCard,
