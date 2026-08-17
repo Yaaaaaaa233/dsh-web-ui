@@ -45,6 +45,7 @@ export type SkinCenterKey =
   | 'wallpaperFitStretch'
   | 'wallpaperHint'
   | 'wallpaperError'
+  | 'wallpaperCompressed'
   | 'mySkins'
   | 'addSkin'
   | 'skinName'
@@ -104,6 +105,7 @@ export const en: Record<SkinCenterKey, string> = {
   wallpaperFitStretch: 'Stretch',
   wallpaperHint: 'Set a local image as the page wallpaper. The occlusion slider above also darkens it. The image stays on this device only.',
   wallpaperError: 'Could not load that image — use a smaller PNG / JPEG / WebP file.',
+  wallpaperCompressed: 'Large image auto-compressed to fit; quality is kept as high as possible.',
   mySkins: 'My skins',
   addSkin: 'Add a skin',
   skinName: 'Name',
@@ -164,6 +166,7 @@ export const zh: Record<SkinCenterKey, string> = {
   wallpaperFitStretch: '拉伸',
   wallpaperHint: '选择本地图片作为页面壁纸；上面的背景遮挡同样会压在壁纸上。图片仅保存在本机。',
   wallpaperError: '无法加载该图片——请换一张较小的 PNG / JPEG / WebP 文件。',
+  wallpaperCompressed: '大图已自动压缩到可嵌入的大小，尽可能保留画质。',
   mySkins: '我的皮肤',
   addSkin: '添加新皮肤',
   skinName: '名称',

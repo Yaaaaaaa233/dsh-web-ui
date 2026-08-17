@@ -46,6 +46,98 @@ const BACKDROP_SKIN_IDS = new Set(['blue-fantasy', 'whale-song', 'whale-mom'])
 /** Wallpaper fit modes, in menu order (mirrors the user-skin model). */
 const WALLPAPER_FITS: WallpaperFit[] = ['cover', 'contain', 'repeat', 'stretch']
 
+/** Longest-side cap for the embedded wallpaper (keep camera photos manageable). */
+const WALLPAPER_MAX_EDGE = 2560
+/** Hard byte budget for the embedded (base64) wallpaper. */
+const WALLPAPER_MAX_BYTES = 6 * 1024 * 1024
+
+/** Approximate decoded bytes from a base64 string length. */
+function base64Bytes(length: number): number {
+  return Math.floor((length * 3) / 4)
+}
+
+/**
+ * Downscale / recompress an image so its data URL fits under the wallpaper
+ * budget instead of rejecting it. Images that already fit are returned
+ * untouched (lossless); large camera shots have their longest side capped and
+ * are re-encoded as WebP (falling back to JPEG), walking quality down and then
+ * resolution until the size budget is met, preserving as much quality as
+ * possible.
+ * @param file - the chosen file (kept for signature symmetry).
+ * @param dataUrl - the raw data URL read from the file.
+ * @returns a data URL that fits the budget.
+ */
+function squeezeWallpaper(file: File, dataUrl: string): Promise<string> {
+  void file
+  return new Promise(resolve => {
+    const img = new Image()
+    img.onload = () => {
+      try {
+        const edge = Math.max(img.naturalWidth || img.width || 0, img.naturalHeight || img.height || 0)
+        const fits = base64Bytes(dataUrl.length) <= WALLPAPER_MAX_BYTES
+        if (edge > 0 && edge <= WALLPAPER_MAX_EDGE && fits) {
+          resolve(dataUrl)
+        } else {
+          resolve(encodeToFit(img, dataUrl))
+        }
+      } catch {
+        resolve(dataUrl)
+      }
+    }
+    img.onerror = () => resolve(dataUrl)
+    img.src = dataUrl
+  })
+}
+
+/** Encode a loaded image at a capped long edge, walking quality/resolution down. */
+function encodeToFit(source: HTMLImageElement, fallback: string): string {
+  const edge = Math.max(source.naturalWidth || 1, source.naturalHeight || 1)
+  const scale = Math.min(1, WALLPAPER_MAX_EDGE / edge)
+  const w = Math.max(1, Math.round((source.naturalWidth || 1) * scale))
+  const h = Math.max(1, Math.round((source.naturalHeight || 1) * scale))
+  const canvas = document.createElement('canvas')
+  canvas.width = w
+  canvas.height = h
+  const ctx = canvas.getContext('2d')
+  if (ctx === null) return fallback
+  ctx.drawImage(source, 0, 0, w, h)
+  let quality = 0.85
+  while (quality >= 0.3) {
+    const url = safeEncode(canvas, quality)
+    if (url !== '' && base64Bytes(url.length) <= WALLPAPER_MAX_BYTES) return url
+    quality -= 0.1
+  }
+  let cw = w
+  let ch = h
+  while (cw > 240) {
+    cw = Math.round(cw * 0.7)
+    ch = Math.round(ch * 0.7)
+    const c2 = document.createElement('canvas')
+    c2.width = cw
+    c2.height = ch
+    const c2ctx = c2.getContext('2d')
+    if (c2ctx === null) break
+    c2ctx.drawImage(canvas, 0, 0, cw, ch)
+    const url = safeEncode(c2, 0.5)
+    if (url !== '' && base64Bytes(url.length) <= WALLPAPER_MAX_BYTES) return url
+  }
+  return fallback
+}
+
+/** Encode a canvas as WebP (falling back to JPEG), never throwing. */
+function safeEncode(canvas: HTMLCanvasElement, quality: number): string {
+  try {
+    let url = canvas.toDataURL('image/webp', quality)
+    if (url === '' || !url.startsWith('data:image/webp')) {
+      url = canvas.toDataURL('image/jpeg', quality)
+    }
+    return url
+  } catch {
+    try { return canvas.toDataURL('image/jpeg', quality) } catch { return '' }
+  }
+}
+
+
 /**
  * Render the skin-center card: a static header naming the plugin, with the
  * always-visible skin list (official default + every installed skin; try-on /
@@ -80,6 +172,8 @@ export function SkinCenter({ t, controller, theme, userSkins, background }: Skin
   const tryOnRequest = useRef(0)
   // The user skin currently in the editor (null = editor closed).
   const [draft, setDraft] = useState<UserSkin | null>(null)
+  // Whether the last picked wallpaper was auto-compressed to fit the budget.
+  const [compressedNote, setCompressedNote] = useState(false)
   // Hidden file input that drives the draft's wallpaper picker.
   const wallpaperInput = useRef<HTMLInputElement | null>(null)
   useEffect(() => {
@@ -87,21 +181,25 @@ export function SkinCenter({ t, controller, theme, userSkins, background }: Skin
     return () => { mounted.current = false }
   }, [])
 
-  /** Read a locally chosen image into a base64 data URL for the draft. */
+  /** Read a locally chosen image, compressing it to fit the storage budget. */
   const pickDraftWallpaper = (file: File): void => {
     if (draft === null) return
     setError(null)
+    setCompressedNote(false)
     if (!file.type.startsWith('image/')) {
-      setError(t('wallpaperError'))
-      return
-    }
-    if (file.size > 6 * 1024 * 1024) {
       setError(t('wallpaperError'))
       return
     }
     const reader = new FileReader()
     reader.onload = () => {
-      if (typeof reader.result === 'string') setDraft({ ...draft, wallpaper: reader.result })
+      if (typeof reader.result !== 'string') return
+      const original = reader.result
+      void squeezeWallpaper(file, original)
+        .then(url => {
+          setDraft(prev => prev === null ? prev : { ...prev, wallpaper: url })
+          setCompressedNote(url !== original)
+        })
+        .catch(() => setError(t('wallpaperError')))
     }
     reader.onerror = () => setError(t('wallpaperError'))
     reader.readAsDataURL(file)
@@ -528,6 +626,7 @@ export function SkinCenter({ t, controller, theme, userSkins, background }: Skin
                               )
                             })}
                           </div>
+                          {compressedNote && <p className={css.backgroundHint}>{t('wallpaperCompressed')}</p>}
                         </div>
 
                         <div className={css.editorField}>

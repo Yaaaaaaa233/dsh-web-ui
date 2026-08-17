@@ -766,6 +766,90 @@ window.__ModuleLoader__.load({
 			"repeat",
 			"stretch"
 		];
+		/** Longest-side cap for the embedded wallpaper (keep camera photos manageable). */
+		const WALLPAPER_MAX_EDGE = 2560;
+		/** Hard byte budget for the embedded (base64) wallpaper. */
+		const WALLPAPER_MAX_BYTES = 6 * 1024 * 1024;
+		/** Approximate decoded bytes from a base64 string length. */
+		function base64Bytes(length) {
+			return Math.floor(length * 3 / 4);
+		}
+		/**
+		* Downscale / recompress an image so its data URL fits under the wallpaper
+		* budget instead of rejecting it. Images that already fit are returned
+		* untouched (lossless); large camera shots have their longest side capped and
+		* are re-encoded as WebP (falling back to JPEG), walking quality down and then
+		* resolution until the size budget is met, preserving as much quality as
+		* possible.
+		* @param file - the chosen file (kept for signature symmetry).
+		* @param dataUrl - the raw data URL read from the file.
+		* @returns a data URL that fits the budget.
+		*/
+		function squeezeWallpaper(file, dataUrl) {
+			return new Promise((resolve) => {
+				const img = new Image();
+				img.onload = () => {
+					try {
+						const edge = Math.max(img.naturalWidth || img.width || 0, img.naturalHeight || img.height || 0);
+						const fits = base64Bytes(dataUrl.length) <= WALLPAPER_MAX_BYTES;
+						if (edge > 0 && edge <= WALLPAPER_MAX_EDGE && fits) resolve(dataUrl);
+						else resolve(encodeToFit(img, dataUrl));
+					} catch {
+						resolve(dataUrl);
+					}
+				};
+				img.onerror = () => resolve(dataUrl);
+				img.src = dataUrl;
+			});
+		}
+		/** Encode a loaded image at a capped long edge, walking quality/resolution down. */
+		function encodeToFit(source, fallback) {
+			const edge = Math.max(source.naturalWidth || 1, source.naturalHeight || 1);
+			const scale = Math.min(1, WALLPAPER_MAX_EDGE / edge);
+			const w = Math.max(1, Math.round((source.naturalWidth || 1) * scale));
+			const h = Math.max(1, Math.round((source.naturalHeight || 1) * scale));
+			const canvas = document.createElement("canvas");
+			canvas.width = w;
+			canvas.height = h;
+			const ctx = canvas.getContext("2d");
+			if (ctx === null) return fallback;
+			ctx.drawImage(source, 0, 0, w, h);
+			let quality = .85;
+			while (quality >= .3) {
+				const url = safeEncode(canvas, quality);
+				if (url !== "" && base64Bytes(url.length) <= WALLPAPER_MAX_BYTES) return url;
+				quality -= .1;
+			}
+			let cw = w;
+			let ch = h;
+			while (cw > 240) {
+				cw = Math.round(cw * .7);
+				ch = Math.round(ch * .7);
+				const c2 = document.createElement("canvas");
+				c2.width = cw;
+				c2.height = ch;
+				const c2ctx = c2.getContext("2d");
+				if (c2ctx === null) break;
+				c2ctx.drawImage(canvas, 0, 0, cw, ch);
+				const url = safeEncode(c2, .5);
+				if (url !== "" && base64Bytes(url.length) <= WALLPAPER_MAX_BYTES) return url;
+			}
+			return fallback;
+		}
+		/** Encode a canvas as WebP (falling back to JPEG), never throwing. */
+		function safeEncode(canvas, quality) {
+			try {
+				let url = canvas.toDataURL("image/webp", quality);
+				if (url === "" || !url.startsWith("data:image/webp")) url = canvas.toDataURL("image/jpeg", quality);
+				return url;
+			} catch {
+				try {
+					return canvas.toDataURL("image/jpeg", quality);
+				} catch {
+					return "";
+				}
+			}
+		}
 		/**
 		* Render the skin-center card: a static header naming the plugin, with the
 		* always-visible skin list (official default + every installed skin; try-on /
@@ -793,6 +877,7 @@ window.__ModuleLoader__.load({
 			const mounted = (0, react.useRef)(false);
 			const tryOnRequest = (0, react.useRef)(0);
 			const [draft, setDraft] = (0, react.useState)(null);
+			const [compressedNote, setCompressedNote] = (0, react.useState)(false);
 			const wallpaperInput = (0, react.useRef)(null);
 			(0, react.useEffect)(() => {
 				mounted.current = true;
@@ -800,24 +885,26 @@ window.__ModuleLoader__.load({
 					mounted.current = false;
 				};
 			}, []);
-			/** Read a locally chosen image into a base64 data URL for the draft. */
+			/** Read a locally chosen image, compressing it to fit the storage budget. */
 			const pickDraftWallpaper = (file) => {
 				if (draft === null) return;
 				setError(null);
+				setCompressedNote(false);
 				if (!file.type.startsWith("image/")) {
-					setError(t("wallpaperError"));
-					return;
-				}
-				if (file.size > 6 * 1024 * 1024) {
 					setError(t("wallpaperError"));
 					return;
 				}
 				const reader = new FileReader();
 				reader.onload = () => {
-					if (typeof reader.result === "string") setDraft({
-						...draft,
-						wallpaper: reader.result
-					});
+					if (typeof reader.result !== "string") return;
+					const original = reader.result;
+					squeezeWallpaper(file, original).then((url) => {
+						setDraft((prev) => prev === null ? prev : {
+							...prev,
+							wallpaper: url
+						});
+						setCompressedNote(url !== original);
+					}).catch(() => setError(t("wallpaperError")));
 				};
 				reader.onerror = () => setError(t("wallpaperError"));
 				reader.readAsDataURL(file);
@@ -1289,6 +1376,10 @@ window.__ModuleLoader__.load({
 															children: t(labelKey)
 														}, fit);
 													})]
+												}),
+												compressedNote && /* @__PURE__ */ (0, react_jsx_runtime.jsx)("p", {
+													className: skin_center_module_css_default.backgroundHint,
+													children: t("wallpaperCompressed")
 												})
 											]
 										}),
@@ -1865,6 +1956,7 @@ window.__ModuleLoader__.load({
 			wallpaperFitStretch: "Stretch",
 			wallpaperHint: "Set a local image as the page wallpaper. The occlusion slider above also darkens it. The image stays on this device only.",
 			wallpaperError: "Could not load that image — use a smaller PNG / JPEG / WebP file.",
+			wallpaperCompressed: "Large image auto-compressed to fit; quality is kept as high as possible.",
 			mySkins: "My skins",
 			addSkin: "Add a skin",
 			skinName: "Name",
@@ -1924,6 +2016,7 @@ window.__ModuleLoader__.load({
 			wallpaperFitStretch: "拉伸",
 			wallpaperHint: "选择本地图片作为页面壁纸；上面的背景遮挡同样会压在壁纸上。图片仅保存在本机。",
 			wallpaperError: "无法加载该图片——请换一张较小的 PNG / JPEG / WebP 文件。",
+			wallpaperCompressed: "大图已自动压缩到可嵌入的大小，尽可能保留画质。",
 			mySkins: "我的皮肤",
 			addSkin: "添加新皮肤",
 			skinName: "名称",
