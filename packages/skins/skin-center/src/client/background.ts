@@ -139,8 +139,8 @@ export class BackgroundController implements SkinBackgroundHandle {
   }>
   /** The fixed backdrop-filter element, present only while active blur > 0. */
   private blurElement: HTMLDivElement | null = null
-  /** The fixed custom-wallpaper element, present only while a wallpaper is set. */
-  private wallpaperElement: HTMLDivElement | null = null
+  /** Snapshot of the body backdrop props taken on first wallpaper activation. */
+  private backdropSnapshot: Map<string, string> | null = null
   /** The body MutationObserver, installed lazily once a blur is active. */
   private observer: MutationObserver | null = null
   /** Pending requestAnimationFrame id for a coalesced recheck. */
@@ -252,7 +252,7 @@ export class BackgroundController implements SkinBackgroundHandle {
       cancelAnimationFrame(this.rafId)
       this.rafId = null
     }
-    this.removeWallpaperElement()
+    this.restoreBackdrop()
     this.removeBlurElement()
     if (this.observer !== null) {
       this.observer.disconnect()
@@ -330,73 +330,86 @@ export class BackgroundController implements SkinBackgroundHandle {
   }
 
   /**
-   * Apply the custom wallpaper on a fixed backdrop element. The element sits
-   * at z-index -1, above the skin's own body painting but below all content,
-   * so a user wallpaper wins over the active skin's art without fighting its
-   * CSSOM writes. The occlusion slider is reused through --dsw-skin-scrim as a
-   * gradient inside the wallpaper's background stack (the variable is read
-   * live, so dragging the slider re-veils the wallpaper with no JS wiring).
-   * The blur element, appended after this one, samples the painted wallpaper
-   * behind it through backdrop-filter.
+   * Apply the custom wallpaper onto `document.body`, in the same layer the
+   * backdrop skins use for their art (body painting + a transparent shell
+   * root). That is the proven way to make a full-page backdrop visible behind
+   * the panels — a negative-z fixed element is hidden by the shell root's
+   * opaque background. The occlusion slider is reused through
+   * --dsw-skin-scrim as a gradient in the background stack (read live, so
+   * dragging re-veils with no JS wiring); the existing blur element samples
+   * this body painting through its backdrop-filter. The body backdrop props
+   * and root background are snapshotted on first activation and restored on
+   * clear, so an active backdrop skin's art returns untouched.
    */
   private applyWallpaper(): void {
     if (this.disposed) return
     if (!this.enabledValue || this.wallpaperUrl === '') {
-      this.removeWallpaperElement()
+      this.restoreBackdrop()
       return
     }
-    const element = this.ensureWallpaperElement()
+    this.snapshotBackdropOnce()
     const scrim = 'var(--dsw-skin-scrim, 0)'
-    element.style.backgroundImage =
-      'linear-gradient(rgba(10, 14, 30, ' + scrim + ') 0%, rgba(10, 14, 30, ' + scrim + ') 100%), url(' + this.wallpaperUrl + ')'
+    document.body.style.setProperty(
+      'background-image',
+      'linear-gradient(rgba(10, 14, 30, ' + scrim + ') 0%, rgba(10, 14, 30, ' + scrim + ') 100%), url(' + this.wallpaperUrl + ')',
+    )
+    document.body.style.setProperty('background-attachment', 'fixed')
     switch (this.wallpaperFitValue) {
       case 'contain':
-        element.style.backgroundSize = 'contain'
-        element.style.backgroundRepeat = 'no-repeat'
-        element.style.backgroundPosition = 'center'
+        document.body.style.setProperty('background-size', 'contain')
+        document.body.style.setProperty('background-repeat', 'no-repeat')
+        document.body.style.setProperty('background-position', 'center')
         break
       case 'repeat':
-        element.style.backgroundSize = 'auto'
-        element.style.backgroundRepeat = 'repeat'
-        element.style.backgroundPosition = 'left top'
+        document.body.style.setProperty('background-size', 'auto')
+        document.body.style.setProperty('background-repeat', 'repeat')
+        document.body.style.setProperty('background-position', 'left top')
         break
       case 'stretch':
-        element.style.backgroundSize = '100% 100%'
-        element.style.backgroundRepeat = 'no-repeat'
-        element.style.backgroundPosition = 'center'
+        document.body.style.setProperty('background-size', '100% 100%')
+        document.body.style.setProperty('background-repeat', 'no-repeat')
+        document.body.style.setProperty('background-position', 'center')
         break
       case 'cover':
       default:
-        element.style.backgroundSize = 'cover'
-        element.style.backgroundRepeat = 'no-repeat'
-        element.style.backgroundPosition = 'center'
+        document.body.style.setProperty('background-size', 'cover')
+        document.body.style.setProperty('background-repeat', 'no-repeat')
+        document.body.style.setProperty('background-position', 'center')
         break
     }
+    const root = document.getElementById('root')
+    if (root !== null) root.style.setProperty('background', 'transparent')
   }
 
-  /** Create (if needed) the fixed custom-wallpaper element. */
-  private ensureWallpaperElement(): HTMLDivElement {
-    if (this.wallpaperElement === null) {
-      const element = document.createElement('div')
-      element.style.position = 'fixed'
-      element.style.inset = '0'
-      element.style.zIndex = '-1'
-      element.style.pointerEvents = 'none'
-      element.setAttribute('aria-hidden', 'true')
-      this.wallpaperElement = element
-      // Insert before the blur element (if any) so the blur samples this
-      // wallpaper through its backdrop-filter.
-      if (this.blurElement !== null) document.body.insertBefore(element, this.blurElement)
-      else document.body.appendChild(element)
+  /** The backdrop CSS props written on body while wallpaper is active. */
+  private static readonly BACKDROP_PROPS = [
+    'background-image',
+    'background-size',
+    'background-repeat',
+    'background-position',
+    'background-attachment',
+  ]
+
+  /** Snapshot the body backdrop props once, before the first wallpaper write. */
+  private snapshotBackdropOnce(): void {
+    if (this.backdropSnapshot !== null) return
+    this.backdropSnapshot = new Map<string, string>()
+    for (const prop of BackgroundController.BACKDROP_PROPS) {
+      this.backdropSnapshot.set(prop, document.body.style.getPropertyValue(prop))
     }
-    return this.wallpaperElement
   }
 
-  /** Remove the fixed custom-wallpaper element, if present. */
-  private removeWallpaperElement(): void {
-    if (this.wallpaperElement === null) return
-    this.wallpaperElement.remove()
-    this.wallpaperElement = null
+  /** Restore the snapshotted body backdrop props and the root background. */
+  private restoreBackdrop(): void {
+    if (this.backdropSnapshot !== null) {
+      for (const [prop, value] of this.backdropSnapshot) {
+        if (value === '') document.body.style.removeProperty(prop)
+        else document.body.style.setProperty(prop, value)
+      }
+      this.backdropSnapshot = null
+    }
+    const root = document.getElementById('root')
+    if (root !== null) root.style.removeProperty('background')
   }
 
   /**

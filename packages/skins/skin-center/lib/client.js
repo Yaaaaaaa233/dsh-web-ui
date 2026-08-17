@@ -303,7 +303,7 @@ window.__ModuleLoader__.load({
 		* apply them to the body instantly, and persist changes through the settings
 		* scope.
 		*/
-		var BackgroundController = class {
+		var BackgroundController = class BackgroundController {
 			enabledValue = true;
 			opacityValue = 0;
 			blurEmptyValue = 0;
@@ -316,8 +316,8 @@ window.__ModuleLoader__.load({
 			scope;
 			/** The fixed backdrop-filter element, present only while active blur > 0. */
 			blurElement = null;
-			/** The fixed custom-wallpaper element, present only while a wallpaper is set. */
-			wallpaperElement = null;
+			/** Snapshot of the body backdrop props taken on first wallpaper activation. */
+			backdropSnapshot = null;
 			/** The body MutationObserver, installed lazily once a blur is active. */
 			observer = null;
 			/** Pending requestAnimationFrame id for a coalesced recheck. */
@@ -421,7 +421,7 @@ window.__ModuleLoader__.load({
 					cancelAnimationFrame(this.rafId);
 					this.rafId = null;
 				}
-				this.removeWallpaperElement();
+				this.restoreBackdrop();
 				this.removeBlurElement();
 				if (this.observer !== null) {
 					this.observer.disconnect();
@@ -483,66 +483,74 @@ window.__ModuleLoader__.load({
 				} catch {}
 			}
 			/**
-			* Apply the custom wallpaper on a fixed backdrop element. The element sits
-			* at z-index -1, above the skin's own body painting but below all content,
-			* so a user wallpaper wins over the active skin's art without fighting its
-			* CSSOM writes. The occlusion slider is reused through --dsw-skin-scrim as a
-			* gradient inside the wallpaper's background stack (the variable is read
-			* live, so dragging the slider re-veils the wallpaper with no JS wiring).
-			* The blur element, appended after this one, samples the painted wallpaper
-			* behind it through backdrop-filter.
+			* Apply the custom wallpaper onto `document.body`, in the same layer the
+			* backdrop skins use for their art (body painting + a transparent shell
+			* root). That is the proven way to make a full-page backdrop visible behind
+			* the panels — a negative-z fixed element is hidden by the shell root's
+			* opaque background. The occlusion slider is reused through
+			* --dsw-skin-scrim as a gradient in the background stack (read live, so
+			* dragging re-veils with no JS wiring); the existing blur element samples
+			* this body painting through its backdrop-filter. The body backdrop props
+			* and root background are snapshotted on first activation and restored on
+			* clear, so an active backdrop skin's art returns untouched.
 			*/
 			applyWallpaper() {
 				if (this.disposed) return;
 				if (!this.enabledValue || this.wallpaperUrl === "") {
-					this.removeWallpaperElement();
+					this.restoreBackdrop();
 					return;
 				}
-				const element = this.ensureWallpaperElement();
-				element.style.backgroundImage = "linear-gradient(rgba(10, 14, 30, var(--dsw-skin-scrim, 0)) 0%, rgba(10, 14, 30, var(--dsw-skin-scrim, 0)) 100%), url(" + this.wallpaperUrl + ")";
+				this.snapshotBackdropOnce();
+				document.body.style.setProperty("background-image", "linear-gradient(rgba(10, 14, 30, var(--dsw-skin-scrim, 0)) 0%, rgba(10, 14, 30, var(--dsw-skin-scrim, 0)) 100%), url(" + this.wallpaperUrl + ")");
+				document.body.style.setProperty("background-attachment", "fixed");
 				switch (this.wallpaperFitValue) {
 					case "contain":
-						element.style.backgroundSize = "contain";
-						element.style.backgroundRepeat = "no-repeat";
-						element.style.backgroundPosition = "center";
+						document.body.style.setProperty("background-size", "contain");
+						document.body.style.setProperty("background-repeat", "no-repeat");
+						document.body.style.setProperty("background-position", "center");
 						break;
 					case "repeat":
-						element.style.backgroundSize = "auto";
-						element.style.backgroundRepeat = "repeat";
-						element.style.backgroundPosition = "left top";
+						document.body.style.setProperty("background-size", "auto");
+						document.body.style.setProperty("background-repeat", "repeat");
+						document.body.style.setProperty("background-position", "left top");
 						break;
 					case "stretch":
-						element.style.backgroundSize = "100% 100%";
-						element.style.backgroundRepeat = "no-repeat";
-						element.style.backgroundPosition = "center";
+						document.body.style.setProperty("background-size", "100% 100%");
+						document.body.style.setProperty("background-repeat", "no-repeat");
+						document.body.style.setProperty("background-position", "center");
 						break;
 					default:
-						element.style.backgroundSize = "cover";
-						element.style.backgroundRepeat = "no-repeat";
-						element.style.backgroundPosition = "center";
+						document.body.style.setProperty("background-size", "cover");
+						document.body.style.setProperty("background-repeat", "no-repeat");
+						document.body.style.setProperty("background-position", "center");
 						break;
 				}
+				const root = document.getElementById("root");
+				if (root !== null) root.style.setProperty("background", "transparent");
 			}
-			/** Create (if needed) the fixed custom-wallpaper element. */
-			ensureWallpaperElement() {
-				if (this.wallpaperElement === null) {
-					const element = document.createElement("div");
-					element.style.position = "fixed";
-					element.style.inset = "0";
-					element.style.zIndex = "-1";
-					element.style.pointerEvents = "none";
-					element.setAttribute("aria-hidden", "true");
-					this.wallpaperElement = element;
-					if (this.blurElement !== null) document.body.insertBefore(element, this.blurElement);
-					else document.body.appendChild(element);
+			/** The backdrop CSS props written on body while wallpaper is active. */
+			static BACKDROP_PROPS = [
+				"background-image",
+				"background-size",
+				"background-repeat",
+				"background-position",
+				"background-attachment"
+			];
+			/** Snapshot the body backdrop props once, before the first wallpaper write. */
+			snapshotBackdropOnce() {
+				if (this.backdropSnapshot !== null) return;
+				this.backdropSnapshot = /* @__PURE__ */ new Map();
+				for (const prop of BackgroundController.BACKDROP_PROPS) this.backdropSnapshot.set(prop, document.body.style.getPropertyValue(prop));
+			}
+			/** Restore the snapshotted body backdrop props and the root background. */
+			restoreBackdrop() {
+				if (this.backdropSnapshot !== null) {
+					for (const [prop, value] of this.backdropSnapshot) if (value === "") document.body.style.removeProperty(prop);
+					else document.body.style.setProperty(prop, value);
+					this.backdropSnapshot = null;
 				}
-				return this.wallpaperElement;
-			}
-			/** Remove the fixed custom-wallpaper element, if present. */
-			removeWallpaperElement() {
-				if (this.wallpaperElement === null) return;
-				this.wallpaperElement.remove();
-				this.wallpaperElement = null;
+				const root = document.getElementById("root");
+				if (root !== null) root.style.removeProperty("background");
 			}
 			/**
 			* Apply the active blur: empty or with-content strength depending on the
