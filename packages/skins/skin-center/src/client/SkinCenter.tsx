@@ -14,7 +14,8 @@ import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots
 import type { ThemeSnapshot } from '@deepseek-ai/dsh-client-ui-theme/client'
 import { SKIN_CENTER_ENTRIES, type SkinCenterEntry } from './generated/skins.ts'
 import { manifestHasSkin } from './manifest.ts'
-import type { SkinBackgroundHandle } from './background.ts'
+import type { SkinBackgroundHandle, WallpaperFit } from './background.ts'
+import { WALLPAPER_FITS } from './background.ts'
 import { activeSkinEntry, TryOnController } from './try-on.ts'
 import css from './skin-center.module.css'
 
@@ -53,6 +54,8 @@ export function SkinCenter({ t, controller, theme, background }: SkinCenterCompo
   const opacity = useSyncExternalStore(background.subscribe, background.opacity)
   const blurEmpty = useSyncExternalStore(background.subscribe, background.blurEmpty)
   const blurContent = useSyncExternalStore(background.subscribe, background.blurContent)
+  const wallpaper = useSyncExternalStore(background.subscribe, background.wallpaper)
+  const wallpaperFit = useSyncExternalStore(background.subscribe, background.wallpaperFit)
   const activePackage = activeSkinEntry()?.package
   const activeId = activeSkinEntry()?.id
   const backdropActive = activeId !== undefined && BACKDROP_SKIN_IDS.has(activeId)
@@ -70,10 +73,32 @@ export function SkinCenter({ t, controller, theme, background }: SkinCenterCompo
   // invalidates older completions so a slow bundle can never overwrite the
   // UI state chosen by a newer click.
   const tryOnRequest = useRef(0)
+  // Hidden file input that drives "choose wallpaper".
+  const wallpaperInput = useRef<HTMLInputElement | null>(null)
   useEffect(() => {
     mounted.current = true
     return () => { mounted.current = false }
   }, [])
+
+  /** Read a locally chosen image into a base64 data URL and apply it. */
+  const onPickWallpaper = (file: File): void => {
+    setError(null)
+    if (!file.type.startsWith('image/')) {
+      setError(t('wallpaperError'))
+      return
+    }
+    // Cap the embedded image so the localStorage record stays reasonable.
+    if (file.size > 6 * 1024 * 1024) {
+      setError(t('wallpaperError'))
+      return
+    }
+    const reader = new FileReader()
+    reader.onload = () => {
+      if (typeof reader.result === 'string') background.setWallpaper(reader.result)
+    }
+    reader.onerror = () => setError(t('wallpaperError'))
+    reader.readAsDataURL(file)
+  }
 
   const tryOn = (entry: SkinCenterEntry): void => {
     if (loadingId === entry.id) return
@@ -413,6 +438,71 @@ export function SkinCenter({ t, controller, theme, background }: SkinCenterCompo
                     <p className={backdropActive ? css.backgroundHint : css.backgroundHintMuted}>
                       {backdropActive ? t('backgroundBlurHint') : t('backgroundBlurInert')}
                     </p>
+                  </div>
+
+                  <div className={css.wallpaperRow}>
+                    <div className={css.wallpaperHead}>
+                      <span className={css.backgroundLabel}>{t('customWallpaper')}</span>
+                      {wallpaper !== ''
+                        ? <span className={css.wallpaperStatus}>{t('wallpaperFit')}</span>
+                        : null}
+                    </div>
+                    <div className={css.wallpaperTools}>
+                      {wallpaper !== ''
+                        && (
+                          <span
+                            className={css.wallpaperPreview}
+                            style={{ backgroundImage: `url(${wallpaper})` }}
+                            aria-hidden="true"
+                          />
+                        )}
+                      <input
+                        ref={wallpaperInput}
+                        type="file"
+                        accept="image/png,image/jpeg,image/webp,image/gif"
+                        style={{ display: 'none' }}
+                        aria-hidden="true"
+                        tabIndex={-1}
+                        onChange={(event) => {
+                          const file = event.target.files?.[0]
+                          if (file !== undefined) onPickWallpaper(file)
+                          event.target.value = ''
+                        }}
+                      />
+                      <button type="button" className={css.button} onClick={() => { wallpaperInput.current?.click() }}>
+                        {t('wallpaperPick')}
+                      </button>
+                      <button
+                        type="button"
+                        className={`${css.button} ${css.buttonGhost}`}
+                        disabled={wallpaper === ''}
+                        onClick={() => { background.setWallpaper(null) }}
+                      >
+                        {t('wallpaperRemove')}
+                      </button>
+                    </div>
+                    <div className={css.themeRow}>
+                      <span className={css.themeLabel}>{t('wallpaperFit')}</span>
+                      {WALLPAPER_FITS.map(fit => {
+                        const labelKey: 'wallpaperFitCover' | 'wallpaperFitContain' | 'wallpaperFitRepeat' | 'wallpaperFitStretch' =
+                          fit === 'cover' ? 'wallpaperFitCover'
+                            : fit === 'contain' ? 'wallpaperFitContain'
+                              : fit === 'repeat' ? 'wallpaperFitRepeat'
+                                : 'wallpaperFitStretch'
+                        return (
+                          <button
+                            key={fit}
+                            type="button"
+                            className={`${css.themeButton} ${wallpaperFit === fit ? css.themeButtonActive : ''}`}
+                            disabled={wallpaper === ''}
+                            onClick={() => { background.setWallpaperFit(fit) }}
+                          >
+                            {t(labelKey)}
+                          </button>
+                        )
+                      })}
+                    </div>
+                    <p className={css.backgroundHint}>{t('wallpaperHint')}</p>
                   </div>
 
 

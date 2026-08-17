@@ -35,6 +35,16 @@ export type SkinCenterKey =
   | 'backgroundBlurInert'
   | 'backgroundHint'
   | 'backgroundHintInert'
+  | 'customWallpaper'
+  | 'wallpaperPick'
+  | 'wallpaperRemove'
+  | 'wallpaperFit'
+  | 'wallpaperFitCover'
+  | 'wallpaperFitContain'
+  | 'wallpaperFitRepeat'
+  | 'wallpaperFitStretch'
+  | 'wallpaperHint'
+  | 'wallpaperError'
 
 export const en: Record<SkinCenterKey, string> = {
   title: 'Skin Center',
@@ -66,6 +76,16 @@ export const en: Record<SkinCenterKey, string> = {
   backgroundBlurInert: 'Visible only with skins that paint a backdrop; the official default has none.',
   backgroundHint: 'Instantly veils the backdrop behind the panels — higher values obscure the art to help you focus.',
   backgroundHintInert: 'Only applies to skins that paint a backdrop (Blue Fantasy / Whale Song). Applies to the official default automatically once such a skin is active.',
+  customWallpaper: 'Custom wallpaper',
+  wallpaperPick: 'Choose image',
+  wallpaperRemove: 'Remove wallpaper',
+  wallpaperFit: 'Fit',
+  wallpaperFitCover: 'Cover',
+  wallpaperFitContain: 'Contain',
+  wallpaperFitRepeat: 'Repeat',
+  wallpaperFitStretch: 'Stretch',
+  wallpaperHint: 'Set a local image as the page wallpaper. The occlusion slider above also darkens it. The image stays on this device only.',
+  wallpaperError: 'Could not load that image — use a smaller PNG / JPEG / WebP file.',
 }
 
 export const zh: Record<SkinCenterKey, string> = {
@@ -98,4 +118,14 @@ export const zh: Record<SkinCenterKey, string> = {
   backgroundBlurInert: '仅对带背景图插画的皮肤可见；官方默认无背景图。',
   backgroundHint: '即时为面板背后的背景加遮罩——数值越高越能弱化插画，帮你集中注意力。',
   backgroundHintInert: '仅对带背景图插画的皮肤（蓝色幻想 / 鲸吟）生效；官方默认无背景图，该滑块对这些皮肤自动生效。',
+  customWallpaper: '自定义壁纸',
+  wallpaperPick: '选择图片',
+  wallpaperRemove: '移除壁纸',
+  wallpaperFit: '铺法',
+  wallpaperFitCover: '填充（铺满裁切）',
+  wallpaperFitContain: '完整（等比留白）',
+  wallpaperFitRepeat: '平铺',
+  wallpaperFitStretch: '拉伸',
+  wallpaperHint: '选择本地图片作为页面壁纸；上面的背景遮挡同样会压在壁纸上。图片仅保存在本机。',
+  wallpaperError: '无法加载该图片——请换一张较小的 PNG / JPEG / WebP 文件。',
 }

@@ -256,6 +256,366 @@ window.__ModuleLoader__.load({
 			return documentHtml.includes(`/plugins/@linxin666/dsh-client-ui-skin-${target}/client.js`);
 		}
 		//#endregion
+		//#region src/client/background.ts
+		/** The namespace string the Host registers (mirrors src/index.ts). */
+		const SKIN_BACKGROUND_NS = "skin-background";
+		/** Field of the background value inside the namespace section. */
+		const OPACITY_FIELD = "backgroundOpacity";
+		/** Field of the empty-conversation backdrop blur inside the namespace section. */
+		const BLUR_EMPTY_FIELD = "backgroundBlurEmpty";
+		/** Field of the with-content backdrop blur inside the namespace section. */
+		const BLUR_CONTENT_FIELD = "backgroundBlurContent";
+		/** CSS custom property written to document.body and read by backdrop skins. */
+		const SCRIM_VAR = "--dsw-skin-scrim";
+		/**
+		* Wallpaper backing store: the chosen image is kept as a base64 data URL in
+		* localStorage (key scoped to this plugin). It lives on the device only and
+		* never crosses the settings transport — a multi-hundred-KB base64 string
+		* would risk exceeding the settings sync payload limits, while localStorage
+		* has no such constraint and survives reloads the same way the settings
+		* namespace does. The occlusion slider still applies to the wallpaper via
+		* the shared --dsw-skin-scrim variable (see applyWallpaper).
+		*/
+		const WALLPAPER_STORAGE_KEY = "dsh.skin.customWallpaper.v1";
+		/** All exported fit modes, in menu order. */
+		const WALLPAPER_FITS = [
+			"cover",
+			"contain",
+			"repeat",
+			"stretch"
+		];
+		/**
+		* Selector for a conversation message row inside the shell's center column.
+		* The `data-pane="conversation"` attribute is stamped by the dsh-web-ui-all
+		* compat shim on the center column; the _userRow / _compactionRow /
+		* _contextRow / _turnErrorRow suffixes are the official shell's CSS-module
+		* hashed message-row classes (hash prefix varies, suffix is stable). Stable
+		* like the repo's compat shim, not hash-dependent.
+		*/
+		const CONVERSATION_CONTENT_SELECTOR = [
+			"[data-pane=\"conversation\"] [class*=\"_userRow\"]",
+			"[data-pane=\"conversation\"] [class*=\"_compactionRow\"]",
+			"[data-pane=\"conversation\"] [class*=\"_contextRow\"]",
+			"[data-pane=\"conversation\"] [class*=\"_turnErrorRow\"]"
+		].join(", ");
+		/**
+		* Own the skin-background scope: read the latest occlusion + blur strengths,
+		* apply them to the body instantly, and persist changes through the settings
+		* scope.
+		*/
+		var BackgroundController = class {
+			enabledValue = true;
+			opacityValue = 0;
+			blurEmptyValue = 0;
+			blurContentValue = 0;
+			/** Current custom wallpaper image (base64 data URL), '' when none. */
+			wallpaperUrl = "";
+			/** Current wallpaper fit mode. */
+			wallpaperFitValue = "cover";
+			listeners = /* @__PURE__ */ new Set();
+			scope;
+			/** The fixed backdrop-filter element, present only while active blur > 0. */
+			blurElement = null;
+			/** The fixed custom-wallpaper element, present only while a wallpaper is set. */
+			wallpaperElement = null;
+			/** The body MutationObserver, installed lazily once a blur is active. */
+			observer = null;
+			/** Pending requestAnimationFrame id for a coalesced recheck. */
+			rafId = null;
+			/** Guard: after dispose no scheduled work may reinstall anything. */
+			disposed = false;
+			/**
+			* @param scope - the bound skin-background settings scope.
+			*/
+			constructor(scope) {
+				this.scope = scope;
+				this.enabledValue = this.readEnabled();
+				this.opacityValue = this.readOpacity();
+				this.blurEmptyValue = this.readBlur(BLUR_EMPTY_FIELD);
+				this.blurContentValue = this.readBlur(BLUR_CONTENT_FIELD);
+				this.readWallpaper();
+				this.applyWallpaper();
+				this.applyOcclusion();
+				this.syncBlur();
+				scope.subscribe(() => {
+					this.enabledValue = this.readEnabled();
+					this.opacityValue = this.readOpacity();
+					this.blurEmptyValue = this.readBlur(BLUR_EMPTY_FIELD);
+					this.blurContentValue = this.readBlur(BLUR_CONTENT_FIELD);
+					this.applyWallpaper();
+					this.applyOcclusion();
+					this.syncBlur();
+					this.publish();
+				});
+			}
+			enabled() {
+				return this.enabledValue;
+			}
+			setEnabled(value) {
+				this.enabledValue = value;
+				this.applyWallpaper();
+				this.applyOcclusion();
+				this.syncBlur();
+				this.publish();
+				this.scope.set("enabled", value);
+			}
+			opacity() {
+				return this.opacityValue;
+			}
+			blurEmpty() {
+				return this.blurEmptyValue;
+			}
+			blurContent() {
+				return this.blurContentValue;
+			}
+			wallpaper() {
+				return this.wallpaperUrl;
+			}
+			wallpaperFit() {
+				return this.wallpaperFitValue;
+			}
+			subscribe(listener) {
+				this.listeners.add(listener);
+				return () => {
+					this.listeners.delete(listener);
+				};
+			}
+			setWallpaper(url) {
+				this.wallpaperUrl = typeof url === "string" && url !== "" ? url : "";
+				this.persistWallpaper();
+				this.applyWallpaper();
+				this.publish();
+			}
+			setWallpaperFit(fit) {
+				this.wallpaperFitValue = fit;
+				this.persistWallpaper();
+				this.applyWallpaper();
+				this.publish();
+			}
+			set(opacity) {
+				const clamped = Math.max(0, Math.min(100, Math.round(opacity)));
+				this.opacityValue = clamped;
+				this.applyOcclusion();
+				this.publish();
+				this.scope.set(OPACITY_FIELD, clamped);
+			}
+			setBlurEmpty(value) {
+				const clamped = this.clampBlur(value);
+				this.blurEmptyValue = clamped;
+				this.ensureObserver();
+				this.syncBlur();
+				this.publish();
+				this.scope.set(BLUR_EMPTY_FIELD, clamped);
+			}
+			setBlurContent(value) {
+				const clamped = this.clampBlur(value);
+				this.blurContentValue = clamped;
+				this.ensureObserver();
+				this.syncBlur();
+				this.publish();
+				this.scope.set(BLUR_CONTENT_FIELD, clamped);
+			}
+			dispose() {
+				this.disposed = true;
+				if (this.rafId !== null) {
+					cancelAnimationFrame(this.rafId);
+					this.rafId = null;
+				}
+				this.removeWallpaperElement();
+				this.removeBlurElement();
+				if (this.observer !== null) {
+					this.observer.disconnect();
+					this.observer = null;
+				}
+			}
+			/** The effective master-switch section value, defaulting to true when absent. */
+			readEnabled() {
+				const raw = this.scope.getSnapshot().value?.enabled;
+				return typeof raw !== "boolean" ? true : raw;
+			}
+			/** The effective occlusion section value, clamped 0-100, defaulting to 0. */
+			readOpacity() {
+				const raw = this.scope.getSnapshot().value?.backgroundOpacity;
+				if (typeof raw !== "number" || !Number.isFinite(raw)) return 0;
+				return Math.max(0, Math.min(100, raw));
+			}
+			/** The effective blur section value for one field, clamped 0-20, defaulting to 0. */
+			readBlur(field) {
+				const raw = this.scope.getSnapshot().value?.[field];
+				if (typeof raw !== "number" || !Number.isFinite(raw)) return 0;
+				return this.clampBlur(raw);
+			}
+			clampBlur(value) {
+				return Math.max(0, Math.min(20, Math.round(value)));
+			}
+			/** Write the current occlusion onto the body CSS variable (0..1 alpha). */
+			applyOcclusion() {
+				if (!this.enabledValue) {
+					document.body.style.removeProperty(SCRIM_VAR);
+					return;
+				}
+				document.body.style.setProperty(SCRIM_VAR, String(this.opacityValue / 100));
+			}
+			/** Load the persisted wallpaper record into local state. */
+			readWallpaper() {
+				let record = null;
+				try {
+					const raw = localStorage.getItem(WALLPAPER_STORAGE_KEY);
+					if (raw !== null) record = JSON.parse(raw);
+				} catch {
+					record = null;
+				}
+				this.wallpaperUrl = typeof record?.url === "string" && record.url !== "" ? record.url : "";
+				this.wallpaperFitValue = WALLPAPER_FITS.includes(record?.fit) ? record?.fit : "cover";
+			}
+			/** Persist the wallpaper record (or remove it when the image is cleared). */
+			persistWallpaper() {
+				try {
+					if (this.wallpaperUrl === "") {
+						localStorage.removeItem(WALLPAPER_STORAGE_KEY);
+						return;
+					}
+					const record = {
+						url: this.wallpaperUrl,
+						fit: this.wallpaperFitValue
+					};
+					localStorage.setItem(WALLPAPER_STORAGE_KEY, JSON.stringify(record));
+				} catch {}
+			}
+			/**
+			* Apply the custom wallpaper on a fixed backdrop element. The element sits
+			* at z-index -1, above the skin's own body painting but below all content,
+			* so a user wallpaper wins over the active skin's art without fighting its
+			* CSSOM writes. The occlusion slider is reused through --dsw-skin-scrim as a
+			* gradient inside the wallpaper's background stack (the variable is read
+			* live, so dragging the slider re-veils the wallpaper with no JS wiring).
+			* The blur element, appended after this one, samples the painted wallpaper
+			* behind it through backdrop-filter.
+			*/
+			applyWallpaper() {
+				if (this.disposed) return;
+				if (!this.enabledValue || this.wallpaperUrl === "") {
+					this.removeWallpaperElement();
+					return;
+				}
+				const element = this.ensureWallpaperElement();
+				element.style.backgroundImage = "linear-gradient(rgba(10, 14, 30, var(--dsw-skin-scrim, 0)) 0%, rgba(10, 14, 30, var(--dsw-skin-scrim, 0)) 100%), url(" + this.wallpaperUrl + ")";
+				switch (this.wallpaperFitValue) {
+					case "contain":
+						element.style.backgroundSize = "contain";
+						element.style.backgroundRepeat = "no-repeat";
+						element.style.backgroundPosition = "center";
+						break;
+					case "repeat":
+						element.style.backgroundSize = "auto";
+						element.style.backgroundRepeat = "repeat";
+						element.style.backgroundPosition = "left top";
+						break;
+					case "stretch":
+						element.style.backgroundSize = "100% 100%";
+						element.style.backgroundRepeat = "no-repeat";
+						element.style.backgroundPosition = "center";
+						break;
+					default:
+						element.style.backgroundSize = "cover";
+						element.style.backgroundRepeat = "no-repeat";
+						element.style.backgroundPosition = "center";
+						break;
+				}
+			}
+			/** Create (if needed) the fixed custom-wallpaper element. */
+			ensureWallpaperElement() {
+				if (this.wallpaperElement === null) {
+					const element = document.createElement("div");
+					element.style.position = "fixed";
+					element.style.inset = "0";
+					element.style.zIndex = "-1";
+					element.style.pointerEvents = "none";
+					element.setAttribute("aria-hidden", "true");
+					this.wallpaperElement = element;
+					if (this.blurElement !== null) document.body.insertBefore(element, this.blurElement);
+					else document.body.appendChild(element);
+				}
+				return this.wallpaperElement;
+			}
+			/** Remove the fixed custom-wallpaper element, if present. */
+			removeWallpaperElement() {
+				if (this.wallpaperElement === null) return;
+				this.wallpaperElement.remove();
+				this.wallpaperElement = null;
+			}
+			/**
+			* Apply the active blur: empty or with-content strength depending on the
+			* conversation state. A value > 0 ensures the fixed blur element exists
+			* with the matching backdrop-filter; 0 removes it.
+			*/
+			syncBlur() {
+				if (this.disposed) return;
+				if (!this.enabledValue) {
+					this.removeBlurElement();
+					return;
+				}
+				this.ensureObserver();
+				const active = this.hasConversationContent() ? this.blurContentValue : this.blurEmptyValue;
+				if (active > 0) this.ensureBlurElement(active);
+				else this.removeBlurElement();
+			}
+			/** True when the conversation pane hosts at least one message row. */
+			hasConversationContent() {
+				return document.querySelector(CONVERSATION_CONTENT_SELECTOR) !== null;
+			}
+			/** Create (if needed) and size the fixed backdrop-filter element. */
+			ensureBlurElement(active) {
+				if (this.blurElement === null) {
+					const element = document.createElement("div");
+					element.style.position = "fixed";
+					element.style.inset = "0";
+					element.style.zIndex = "-1";
+					element.style.pointerEvents = "none";
+					element.setAttribute("aria-hidden", "true");
+					this.blurElement = element;
+					document.body.appendChild(element);
+				}
+				const blur = "blur(" + active + "px)";
+				this.blurElement.style.backdropFilter = blur;
+				this.blurElement.style.setProperty("-webkit-backdrop-filter", blur);
+			}
+			/** Remove the fixed blur element, if present. */
+			removeBlurElement() {
+				if (this.blurElement === null) return;
+				this.blurElement.remove();
+				this.blurElement = null;
+			}
+			/**
+			* Install the MutationObserver on document.body only when either blur
+			* field is active, so a fully-disabled blur never pays the observation
+			* cost. Runs lazily on the first non-zero set.
+			*/
+			ensureObserver() {
+				if (this.disposed || this.observer !== null) return;
+				if (this.blurEmptyValue <= 0 && this.blurContentValue <= 0) return;
+				this.observer = new MutationObserver(() => this.scheduleRecheck());
+				this.observer.observe(document.body, {
+					childList: true,
+					subtree: true,
+					attributes: true,
+					attributeFilter: ["class"]
+				});
+			}
+			/** Coalesce burst mutations into one rAF-delayed recheck. */
+			scheduleRecheck() {
+				if (this.disposed || this.rafId !== null) return;
+				this.rafId = requestAnimationFrame(() => {
+					this.rafId = null;
+					if (this.disposed) return;
+					this.syncBlur();
+				});
+			}
+			publish() {
+				for (const listener of this.listeners) listener();
+			}
+		};
+		//#endregion
 		//#region src/client/try-on.ts
 		/**
 		* Try-on engine for the in-GUI skin center.
@@ -672,7 +1032,7 @@ window.__ModuleLoader__.load({
 		};
 		//#endregion
 		//#region \0dsh-css:packages/skins/skin-center/src/client/skin-center.module.css.mjs
-		const css = "body[data-dsh-skin-center] .eDzMgW_sectionList{margin:0;padding:0;list-style:none}body[data-dsh-skin-center] .eDzMgW_pluginCard{border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-3);border-radius:12px;list-style:none;transition:border-color .16s,background .16s}body[data-dsh-skin-center] .eDzMgW_pluginCard:hover{border-color:var(--dsw-alias-label-dimmed)}body[data-dsh-skin-center] .eDzMgW_cardHeaderStatic{align-items:center;gap:12px;width:100%;padding:14px 16px;display:flex}body[data-dsh-skin-center] .eDzMgW_headText{flex-direction:column;flex:1;gap:4px;min-width:0;display:flex}body[data-dsh-skin-center] .eDzMgW_pluginName{color:var(--dsw-alias-label-primary);align-items:baseline;gap:8px;font-size:15px;font-weight:600;line-height:1.4;display:flex}body[data-dsh-skin-center] .eDzMgW_cardDescription{color:var(--dsw-alias-label-tertiary);font-size:13px;line-height:1.5}body[data-dsh-skin-center] .eDzMgW_cardBody{border-top:1px solid var(--dsw-alias-border-l2);flex-direction:column;gap:12px;margin:0 16px;padding:12px 0 8px;display:flex}body[data-dsh-skin-center] .eDzMgW_head{flex-direction:column;gap:6px;display:flex}body[data-dsh-skin-center] .eDzMgW_titleBadge{color:var(--dsw-alias-label-secondary,#6b7280);font-size:11px;font-weight:500}body[data-dsh-skin-center] .eDzMgW_intro{color:var(--dsw-alias-label-secondary,#6b7280);font-size:12.5px;line-height:1.55}body[data-dsh-skin-center] .eDzMgW_themeRow{align-items:center;gap:8px;margin-top:2px;display:flex}body[data-dsh-skin-center] .eDzMgW_themeLabel{color:var(--dsw-alias-label-secondary,#6b7280);margin-right:2px;font-size:12px}body[data-dsh-skin-center] .eDzMgW_themeButton{border:1px solid var(--dsw-alias-border-l3,#cbd5e1);background:var(--dsw-alias-bg-layer-2,#fff);color:var(--dsw-alias-label-primary,#172a45);cursor:pointer;border-radius:6px;padding:5px 10px;font-size:12px;line-height:1;transition:background .12s,border-color .12s,color .12s}body[data-dsh-skin-center] .eDzMgW_themeButton:hover{border-color:var(--dsw-alias-border-l4,#94a3b8)}body[data-dsh-skin-center] .eDzMgW_themeButton:active{border-color:var(--dsw-alias-brand-primary,#2b7cd9);background:var(--dsw-alias-button-primary-dimmed,#e8f1fc);color:var(--dsw-alias-brand-primary,#1e63b8)}body[data-dsh-skin-center] .eDzMgW_themeButton:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#2b7cd9);outline-offset:2px}body[data-dsh-skin-center] .eDzMgW_themeButtonActive{border-color:var(--dsw-alias-brand-primary,#2b7cd9);background:var(--dsw-alias-button-primary-dimmed,#e8f1fc);color:var(--dsw-alias-brand-primary,#1e63b8)}body[data-dsh-skin-center] .eDzMgW_list{flex-direction:column;gap:10px;display:flex}body[data-dsh-skin-center] .eDzMgW_card{border:1px solid var(--dsw-alias-border-l1,#e2e8f0);background:var(--dsw-alias-bg-layer-2,#fff);border-radius:10px;flex-direction:column;gap:8px;padding:12px 14px;display:flex}body[data-dsh-skin-center] .eDzMgW_cardHead{align-items:center;gap:10px;min-width:0;display:flex}body[data-dsh-skin-center] .eDzMgW_swatch{width:14px;height:14px;box-shadow:inset 0 0 0 1px var(--dsw-alias-border-l4,#0f172a1f);border-radius:50%;flex:none}body[data-dsh-skin-center] .eDzMgW_cardName{text-overflow:ellipsis;white-space:nowrap;min-width:0;font-size:13.5px;font-weight:600;overflow:hidden}body[data-dsh-skin-center] .eDzMgW_cardTagline{color:var(--dsw-alias-label-secondary,#6b7280);font-size:12px;line-height:1.45}body[data-dsh-skin-center] .eDzMgW_badge{letter-spacing:.02em;border-radius:999px;flex:none;min-width:0;margin-left:auto;padding:2px 8px;font-size:11px;font-weight:600}body[data-dsh-skin-center] .eDzMgW_badgeActive{color:var(--dsw-alias-state-success-primary,#0f6b3a);background:var(--dsw-alias-state-success-tertiary,#dcf3e5)}body[data-dsh-skin-center] .eDzMgW_badgeTrying{color:var(--dsw-alias-brand-primary,#1e63b8);background:var(--dsw-alias-button-primary-dimmed,#e2edfc)}body[data-dsh-skin-center] .eDzMgW_actions{flex-wrap:wrap;align-items:center;gap:8px;display:flex}body[data-dsh-skin-center] .eDzMgW_button{border:1px solid var(--dsw-alias-border-l3,#cbd5e1);background:var(--dsw-alias-bg-layer-2,#fff);color:var(--dsw-alias-label-primary,#172a45);cursor:pointer;border-radius:7px;padding:6px 12px;font-size:12px;line-height:1;transition:background .12s,border-color .12s,color .12s}body[data-dsh-skin-center] .eDzMgW_button:hover:not(:disabled){border-color:var(--dsw-alias-brand-primary,#2b7cd9);color:var(--dsw-alias-brand-primary,#1e63b8)}body[data-dsh-skin-center] .eDzMgW_button:active:not(:disabled){border-color:var(--dsw-alias-button-primary-hover,#1e63b8);background:var(--dsw-alias-button-primary-dimmed,#e8f1fc);color:var(--dsw-alias-brand-primary,#1e63b8)}body[data-dsh-skin-center] .eDzMgW_button:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#2b7cd9);outline-offset:2px}body[data-dsh-skin-center] .eDzMgW_buttonPrimary{border-color:var(--dsw-alias-brand-primary,#2b7cd9);background:var(--dsw-alias-button-primary-fill,#2b7cd9);color:var(--dsw-alias-label-primary-foreground,#fff)}body[data-dsh-skin-center] .eDzMgW_buttonPrimary:hover:not(:disabled){border-color:var(--dsw-alias-button-primary-hover,#1e63b8);background:var(--dsw-alias-button-primary-hover,#1e63b8);color:var(--dsw-alias-label-primary-foreground,#fff)}body[data-dsh-skin-center] .eDzMgW_buttonPrimary:active:not(:disabled),body[data-dsh-skin-center] .eDzMgW_buttonPrimary:focus-visible:not(:disabled){border-color:var(--dsw-alias-button-primary-hover,#1e63b8);background:var(--dsw-alias-button-primary-hover,#1e63b8)}body[data-dsh-skin-center] .eDzMgW_buttonGhost{background:0 0;border-color:#0000}body[data-dsh-skin-center] .eDzMgW_button:disabled{opacity:.55;cursor:default}body[data-dsh-skin-center] .eDzMgW_error{color:var(--dsw-alias-state-error-primary,#b42318);font-size:12px}body[data-dsh-skin-center] .eDzMgW_enableRow{flex-wrap:wrap;align-items:center;gap:8px;padding:8px 0;display:flex}body[data-dsh-skin-center] .eDzMgW_enableLabel{color:var(--dsw-alias-label-primary,#172a45);font-size:12.5px;font-weight:600}body[data-dsh-skin-center] .eDzMgW_enableHint{min-width:100%;color:var(--dsw-alias-label-secondary,#6b7280);flex:1;margin:0;font-size:12px;line-height:1.5}body[data-dsh-skin-center] .eDzMgW_switch{border:1px solid var(--dsw-alias-border-l3,#cbd5e1);background:var(--dsw-alias-bg-layer-3,#e2e8f0);cursor:pointer;border-radius:999px;flex:none;align-items:center;width:40px;height:22px;padding:2px;transition:background .12s,border-color .12s;display:inline-flex;position:relative}body[data-dsh-skin-center] .eDzMgW_switchOn{border-color:var(--dsw-alias-brand-primary,#2b7cd9);background:var(--dsw-alias-brand-primary,#2b7cd9)}body[data-dsh-skin-center] .eDzMgW_switch:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#2b7cd9);outline-offset:2px}body[data-dsh-skin-center] .eDzMgW_switchThumb{background:var(--dsw-alias-label-primary-foreground,#fff);width:18px;height:18px;box-shadow:0 0 0 1px var(--dsw-alias-border-l4,#0f172a1f);border-radius:50%;transition:transform .12s;display:block;transform:translate(0)}body[data-dsh-skin-center] .eDzMgW_switchOn .eDzMgW_switchThumb{transform:translate(18px)}body[data-dsh-skin-center] .eDzMgW_offNote{color:var(--dsw-alias-label-secondary,#6b7280);margin:0;font-size:12.5px;line-height:1.5}body[data-dsh-skin-center] .eDzMgW_backgroundRow{flex-direction:column;gap:6px;padding:8px 0;display:flex}body[data-dsh-skin-center] .eDzMgW_backgroundHead{align-items:center;gap:8px;display:flex}body[data-dsh-skin-center] .eDzMgW_backgroundLabel{color:var(--dsw-alias-label-primary,#172a45);font-size:12.5px;font-weight:600}body[data-dsh-skin-center] .eDzMgW_backgroundValue{font-variant-numeric:tabular-nums;color:var(--dsw-alias-brand-primary,#2b7cd9);flex:none;margin-left:auto;font-size:12px}body[data-dsh-skin-center] .eDzMgW_backgroundRange{background:var(--dsw-alias-label-tertiary,#9aa4b5);background:color-mix(in srgb, var(--dsw-alias-label-tertiary,#9aa4b5) 45%, transparent);width:100%;height:4px;box-shadow:0 0 0 1px var(--dsw-alias-border-l3,#cbd5e1);-webkit-appearance:none;appearance:none;cursor:pointer;border-radius:999px;margin:0}body[data-dsh-skin-center] .eDzMgW_backgroundRange::-webkit-slider-runnable-track{background:var(--dsw-alias-bg-layer-3,#e2e8f0);border-radius:999px;height:4px}body[data-dsh-skin-center] .eDzMgW_backgroundRange::-moz-range-track{background:var(--dsw-alias-bg-layer-3,#e2e8f0);border-radius:999px;height:4px}body[data-dsh-skin-center] .eDzMgW_backgroundRange::-webkit-slider-thumb{-webkit-appearance:none;appearance:none;border:2px solid var(--dsw-alias-label-primary-foreground,#fff);background:var(--dsw-alias-brand-primary,#2b7cd9);width:14px;height:14px;box-shadow:0 0 0 1px var(--dsw-alias-border-l4,#0f172a1f);cursor:pointer;border-radius:50%}body[data-dsh-skin-center] .eDzMgW_backgroundRange::-moz-range-thumb{border:2px solid var(--dsw-alias-label-primary-foreground,#fff);background:var(--dsw-alias-brand-primary,#2b7cd9);width:12px;height:12px;box-shadow:0 0 0 1px var(--dsw-alias-border-l4,#0f172a1f);cursor:pointer;border-radius:50%}body[data-dsh-skin-center] .eDzMgW_backgroundRange:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#2b7cd9);outline-offset:2px}body[data-dsh-skin-center] .eDzMgW_backgroundHint{color:var(--dsw-alias-label-secondary,#6b7280);font-size:12px;line-height:1.5}body[data-dsh-skin-center] .eDzMgW_backgroundHintMuted{color:var(--dsw-alias-label-tertiary,#9aa4b5);font-size:12px;line-height:1.5}@media (prefers-reduced-motion:reduce){body[data-dsh-skin-center] .eDzMgW_pluginCard,body[data-dsh-skin-center] .eDzMgW_themeButton,body[data-dsh-skin-center] .eDzMgW_button,body[data-dsh-skin-center] .eDzMgW_switch,body[data-dsh-skin-center] .eDzMgW_switchThumb{transition:none}}";
+		const css = "body[data-dsh-skin-center] .eDzMgW_sectionList{margin:0;padding:0;list-style:none}body[data-dsh-skin-center] .eDzMgW_pluginCard{border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-3);border-radius:12px;list-style:none;transition:border-color .16s,background .16s}body[data-dsh-skin-center] .eDzMgW_pluginCard:hover{border-color:var(--dsw-alias-label-dimmed)}body[data-dsh-skin-center] .eDzMgW_cardHeaderStatic{align-items:center;gap:12px;width:100%;padding:14px 16px;display:flex}body[data-dsh-skin-center] .eDzMgW_headText{flex-direction:column;flex:1;gap:4px;min-width:0;display:flex}body[data-dsh-skin-center] .eDzMgW_pluginName{color:var(--dsw-alias-label-primary);align-items:baseline;gap:8px;font-size:15px;font-weight:600;line-height:1.4;display:flex}body[data-dsh-skin-center] .eDzMgW_cardDescription{color:var(--dsw-alias-label-tertiary);font-size:13px;line-height:1.5}body[data-dsh-skin-center] .eDzMgW_cardBody{border-top:1px solid var(--dsw-alias-border-l2);flex-direction:column;gap:12px;margin:0 16px;padding:12px 0 8px;display:flex}body[data-dsh-skin-center] .eDzMgW_head{flex-direction:column;gap:6px;display:flex}body[data-dsh-skin-center] .eDzMgW_titleBadge{color:var(--dsw-alias-label-secondary,#6b7280);font-size:11px;font-weight:500}body[data-dsh-skin-center] .eDzMgW_intro{color:var(--dsw-alias-label-secondary,#6b7280);font-size:12.5px;line-height:1.55}body[data-dsh-skin-center] .eDzMgW_themeRow{align-items:center;gap:8px;margin-top:2px;display:flex}body[data-dsh-skin-center] .eDzMgW_themeLabel{color:var(--dsw-alias-label-secondary,#6b7280);margin-right:2px;font-size:12px}body[data-dsh-skin-center] .eDzMgW_themeButton{border:1px solid var(--dsw-alias-border-l3,#cbd5e1);background:var(--dsw-alias-bg-layer-2,#fff);color:var(--dsw-alias-label-primary,#172a45);cursor:pointer;border-radius:6px;padding:5px 10px;font-size:12px;line-height:1;transition:background .12s,border-color .12s,color .12s}body[data-dsh-skin-center] .eDzMgW_themeButton:hover{border-color:var(--dsw-alias-border-l4,#94a3b8)}body[data-dsh-skin-center] .eDzMgW_themeButton:active{border-color:var(--dsw-alias-brand-primary,#2b7cd9);background:var(--dsw-alias-button-primary-dimmed,#e8f1fc);color:var(--dsw-alias-brand-primary,#1e63b8)}body[data-dsh-skin-center] .eDzMgW_themeButton:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#2b7cd9);outline-offset:2px}body[data-dsh-skin-center] .eDzMgW_themeButtonActive{border-color:var(--dsw-alias-brand-primary,#2b7cd9);background:var(--dsw-alias-button-primary-dimmed,#e8f1fc);color:var(--dsw-alias-brand-primary,#1e63b8)}body[data-dsh-skin-center] .eDzMgW_list{flex-direction:column;gap:10px;display:flex}body[data-dsh-skin-center] .eDzMgW_card{border:1px solid var(--dsw-alias-border-l1,#e2e8f0);background:var(--dsw-alias-bg-layer-2,#fff);border-radius:10px;flex-direction:column;gap:8px;padding:12px 14px;display:flex}body[data-dsh-skin-center] .eDzMgW_cardHead{align-items:center;gap:10px;min-width:0;display:flex}body[data-dsh-skin-center] .eDzMgW_swatch{width:14px;height:14px;box-shadow:inset 0 0 0 1px var(--dsw-alias-border-l4,#0f172a1f);border-radius:50%;flex:none}body[data-dsh-skin-center] .eDzMgW_cardName{text-overflow:ellipsis;white-space:nowrap;min-width:0;font-size:13.5px;font-weight:600;overflow:hidden}body[data-dsh-skin-center] .eDzMgW_cardTagline{color:var(--dsw-alias-label-secondary,#6b7280);font-size:12px;line-height:1.45}body[data-dsh-skin-center] .eDzMgW_badge{letter-spacing:.02em;border-radius:999px;flex:none;min-width:0;margin-left:auto;padding:2px 8px;font-size:11px;font-weight:600}body[data-dsh-skin-center] .eDzMgW_badgeActive{color:var(--dsw-alias-state-success-primary,#0f6b3a);background:var(--dsw-alias-state-success-tertiary,#dcf3e5)}body[data-dsh-skin-center] .eDzMgW_badgeTrying{color:var(--dsw-alias-brand-primary,#1e63b8);background:var(--dsw-alias-button-primary-dimmed,#e2edfc)}body[data-dsh-skin-center] .eDzMgW_actions{flex-wrap:wrap;align-items:center;gap:8px;display:flex}body[data-dsh-skin-center] .eDzMgW_button{border:1px solid var(--dsw-alias-border-l3,#cbd5e1);background:var(--dsw-alias-bg-layer-2,#fff);color:var(--dsw-alias-label-primary,#172a45);cursor:pointer;border-radius:7px;padding:6px 12px;font-size:12px;line-height:1;transition:background .12s,border-color .12s,color .12s}body[data-dsh-skin-center] .eDzMgW_button:hover:not(:disabled){border-color:var(--dsw-alias-brand-primary,#2b7cd9);color:var(--dsw-alias-brand-primary,#1e63b8)}body[data-dsh-skin-center] .eDzMgW_button:active:not(:disabled){border-color:var(--dsw-alias-button-primary-hover,#1e63b8);background:var(--dsw-alias-button-primary-dimmed,#e8f1fc);color:var(--dsw-alias-brand-primary,#1e63b8)}body[data-dsh-skin-center] .eDzMgW_button:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#2b7cd9);outline-offset:2px}body[data-dsh-skin-center] .eDzMgW_buttonPrimary{border-color:var(--dsw-alias-brand-primary,#2b7cd9);background:var(--dsw-alias-button-primary-fill,#2b7cd9);color:var(--dsw-alias-label-primary-foreground,#fff)}body[data-dsh-skin-center] .eDzMgW_buttonPrimary:hover:not(:disabled){border-color:var(--dsw-alias-button-primary-hover,#1e63b8);background:var(--dsw-alias-button-primary-hover,#1e63b8);color:var(--dsw-alias-label-primary-foreground,#fff)}body[data-dsh-skin-center] .eDzMgW_buttonPrimary:active:not(:disabled),body[data-dsh-skin-center] .eDzMgW_buttonPrimary:focus-visible:not(:disabled){border-color:var(--dsw-alias-button-primary-hover,#1e63b8);background:var(--dsw-alias-button-primary-hover,#1e63b8)}body[data-dsh-skin-center] .eDzMgW_buttonGhost{background:0 0;border-color:#0000}body[data-dsh-skin-center] .eDzMgW_button:disabled{opacity:.55;cursor:default}body[data-dsh-skin-center] .eDzMgW_error{color:var(--dsw-alias-state-error-primary,#b42318);font-size:12px}body[data-dsh-skin-center] .eDzMgW_enableRow{flex-wrap:wrap;align-items:center;gap:8px;padding:8px 0;display:flex}body[data-dsh-skin-center] .eDzMgW_enableLabel{color:var(--dsw-alias-label-primary,#172a45);font-size:12.5px;font-weight:600}body[data-dsh-skin-center] .eDzMgW_enableHint{min-width:100%;color:var(--dsw-alias-label-secondary,#6b7280);flex:1;margin:0;font-size:12px;line-height:1.5}body[data-dsh-skin-center] .eDzMgW_switch{border:1px solid var(--dsw-alias-border-l3,#cbd5e1);background:var(--dsw-alias-bg-layer-3,#e2e8f0);cursor:pointer;border-radius:999px;flex:none;align-items:center;width:40px;height:22px;padding:2px;transition:background .12s,border-color .12s;display:inline-flex;position:relative}body[data-dsh-skin-center] .eDzMgW_switchOn{border-color:var(--dsw-alias-brand-primary,#2b7cd9);background:var(--dsw-alias-brand-primary,#2b7cd9)}body[data-dsh-skin-center] .eDzMgW_switch:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#2b7cd9);outline-offset:2px}body[data-dsh-skin-center] .eDzMgW_switchThumb{background:var(--dsw-alias-label-primary-foreground,#fff);width:18px;height:18px;box-shadow:0 0 0 1px var(--dsw-alias-border-l4,#0f172a1f);border-radius:50%;transition:transform .12s;display:block;transform:translate(0)}body[data-dsh-skin-center] .eDzMgW_switchOn .eDzMgW_switchThumb{transform:translate(18px)}body[data-dsh-skin-center] .eDzMgW_offNote{color:var(--dsw-alias-label-secondary,#6b7280);margin:0;font-size:12.5px;line-height:1.5}body[data-dsh-skin-center] .eDzMgW_backgroundRow{flex-direction:column;gap:6px;padding:8px 0;display:flex}body[data-dsh-skin-center] .eDzMgW_backgroundHead{align-items:center;gap:8px;display:flex}body[data-dsh-skin-center] .eDzMgW_backgroundLabel{color:var(--dsw-alias-label-primary,#172a45);font-size:12.5px;font-weight:600}body[data-dsh-skin-center] .eDzMgW_backgroundValue{font-variant-numeric:tabular-nums;color:var(--dsw-alias-brand-primary,#2b7cd9);flex:none;margin-left:auto;font-size:12px}body[data-dsh-skin-center] .eDzMgW_backgroundRange{background:var(--dsw-alias-label-tertiary,#9aa4b5);background:color-mix(in srgb, var(--dsw-alias-label-tertiary,#9aa4b5) 45%, transparent);width:100%;height:4px;box-shadow:0 0 0 1px var(--dsw-alias-border-l3,#cbd5e1);-webkit-appearance:none;appearance:none;cursor:pointer;border-radius:999px;margin:0}body[data-dsh-skin-center] .eDzMgW_backgroundRange::-webkit-slider-runnable-track{background:var(--dsw-alias-bg-layer-3,#e2e8f0);border-radius:999px;height:4px}body[data-dsh-skin-center] .eDzMgW_backgroundRange::-moz-range-track{background:var(--dsw-alias-bg-layer-3,#e2e8f0);border-radius:999px;height:4px}body[data-dsh-skin-center] .eDzMgW_backgroundRange::-webkit-slider-thumb{-webkit-appearance:none;appearance:none;border:2px solid var(--dsw-alias-label-primary-foreground,#fff);background:var(--dsw-alias-brand-primary,#2b7cd9);width:14px;height:14px;box-shadow:0 0 0 1px var(--dsw-alias-border-l4,#0f172a1f);cursor:pointer;border-radius:50%}body[data-dsh-skin-center] .eDzMgW_backgroundRange::-moz-range-thumb{border:2px solid var(--dsw-alias-label-primary-foreground,#fff);background:var(--dsw-alias-brand-primary,#2b7cd9);width:12px;height:12px;box-shadow:0 0 0 1px var(--dsw-alias-border-l4,#0f172a1f);cursor:pointer;border-radius:50%}body[data-dsh-skin-center] .eDzMgW_backgroundRange:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#2b7cd9);outline-offset:2px}body[data-dsh-skin-center] .eDzMgW_backgroundHint{color:var(--dsw-alias-label-secondary,#6b7280);font-size:12px;line-height:1.5}body[data-dsh-skin-center] .eDzMgW_backgroundHintMuted{color:var(--dsw-alias-label-tertiary,#9aa4b5);font-size:12px;line-height:1.5}body[data-dsh-skin-center] .eDzMgW_wallpaperRow{flex-direction:column;gap:6px;padding:8px 0;display:flex}body[data-dsh-skin-center] .eDzMgW_wallpaperHead{align-items:center;gap:8px;display:flex}body[data-dsh-skin-center] .eDzMgW_wallpaperTools{flex-wrap:wrap;align-items:center;gap:8px;display:flex}body[data-dsh-skin-center] .eDzMgW_wallpaperStatus{color:var(--dsw-alias-state-success-primary,#0f6b3a);flex:none;margin-left:auto;font-size:11px;font-weight:500}body[data-dsh-skin-center] .eDzMgW_wallpaperPreview{border:1px solid var(--dsw-alias-border-l3,#cbd5e1);background-color:var(--dsw-alias-bg-layer-3,#e2e8f0);background-position:50%;background-size:cover;border-radius:6px;flex:none;width:44px;height:28px}@media (prefers-reduced-motion:reduce){body[data-dsh-skin-center] .eDzMgW_pluginCard,body[data-dsh-skin-center] .eDzMgW_themeButton,body[data-dsh-skin-center] .eDzMgW_button,body[data-dsh-skin-center] .eDzMgW_switch,body[data-dsh-skin-center] .eDzMgW_switchThumb{transition:none}}";
 		const tagId = "@linxin666/dsh-client-ui-skin-center/skin-center.module.css";
 		if (typeof document !== "undefined" && document.querySelector("style[data-plugin-css=" + JSON.stringify(tagId) + "]") === null) {
 			const tag = document.createElement("style");
@@ -723,7 +1083,12 @@ window.__ModuleLoader__.load({
 			"themeButtonActive": "eDzMgW_themeButtonActive",
 			"themeLabel": "eDzMgW_themeLabel",
 			"themeRow": "eDzMgW_themeRow",
-			"titleBadge": "eDzMgW_titleBadge"
+			"titleBadge": "eDzMgW_titleBadge",
+			"wallpaperHead": "eDzMgW_wallpaperHead",
+			"wallpaperPreview": "eDzMgW_wallpaperPreview",
+			"wallpaperRow": "eDzMgW_wallpaperRow",
+			"wallpaperStatus": "eDzMgW_wallpaperStatus",
+			"wallpaperTools": "eDzMgW_wallpaperTools"
 		};
 		//#endregion
 		//#region src/client/SkinCenter.tsx
@@ -759,6 +1124,8 @@ window.__ModuleLoader__.load({
 			const opacity = (0, react.useSyncExternalStore)(background.subscribe, background.opacity);
 			const blurEmpty = (0, react.useSyncExternalStore)(background.subscribe, background.blurEmpty);
 			const blurContent = (0, react.useSyncExternalStore)(background.subscribe, background.blurContent);
+			const wallpaper = (0, react.useSyncExternalStore)(background.subscribe, background.wallpaper);
+			const wallpaperFit = (0, react.useSyncExternalStore)(background.subscribe, background.wallpaperFit);
 			const activePackage = activeSkinEntry()?.package;
 			const activeId = activeSkinEntry()?.id;
 			const backdropActive = activeId !== void 0 && BACKDROP_SKIN_IDS.has(activeId);
@@ -770,12 +1137,31 @@ window.__ModuleLoader__.load({
 			const [, forceRender] = (0, react.useState)(0);
 			const mounted = (0, react.useRef)(false);
 			const tryOnRequest = (0, react.useRef)(0);
+			const wallpaperInput = (0, react.useRef)(null);
 			(0, react.useEffect)(() => {
 				mounted.current = true;
 				return () => {
 					mounted.current = false;
 				};
 			}, []);
+			/** Read a locally chosen image into a base64 data URL and apply it. */
+			const onPickWallpaper = (file) => {
+				setError(null);
+				if (!file.type.startsWith("image/")) {
+					setError(t("wallpaperError"));
+					return;
+				}
+				if (file.size > 6 * 1024 * 1024) {
+					setError(t("wallpaperError"));
+					return;
+				}
+				const reader = new FileReader();
+				reader.onload = () => {
+					if (typeof reader.result === "string") background.setWallpaper(reader.result);
+				};
+				reader.onerror = () => setError(t("wallpaperError"));
+				reader.readAsDataURL(file);
+			};
 			const tryOn = (entry) => {
 				if (loadingId === entry.id) return;
 				const request = ++tryOnRequest.current;
@@ -1135,6 +1521,83 @@ window.__ModuleLoader__.load({
 								})
 							]
 						}),
+						/* @__PURE__ */ (0, react_jsx_runtime.jsxs)("div", {
+							className: skin_center_module_css_default.wallpaperRow,
+							children: [
+								/* @__PURE__ */ (0, react_jsx_runtime.jsxs)("div", {
+									className: skin_center_module_css_default.wallpaperHead,
+									children: [/* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
+										className: skin_center_module_css_default.backgroundLabel,
+										children: t("customWallpaper")
+									}), wallpaper !== "" ? /* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
+										className: skin_center_module_css_default.wallpaperStatus,
+										children: t("wallpaperFit")
+									}) : null]
+								}),
+								/* @__PURE__ */ (0, react_jsx_runtime.jsxs)("div", {
+									className: skin_center_module_css_default.wallpaperTools,
+									children: [
+										wallpaper !== "" && /* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
+											className: skin_center_module_css_default.wallpaperPreview,
+											style: { backgroundImage: `url(${wallpaper})` },
+											"aria-hidden": "true"
+										}),
+										/* @__PURE__ */ (0, react_jsx_runtime.jsx)("input", {
+											ref: wallpaperInput,
+											type: "file",
+											accept: "image/png,image/jpeg,image/webp,image/gif",
+											style: { display: "none" },
+											"aria-hidden": "true",
+											tabIndex: -1,
+											onChange: (event) => {
+												const file = event.target.files?.[0];
+												if (file !== void 0) onPickWallpaper(file);
+												event.target.value = "";
+											}
+										}),
+										/* @__PURE__ */ (0, react_jsx_runtime.jsx)("button", {
+											type: "button",
+											className: skin_center_module_css_default.button,
+											onClick: () => {
+												wallpaperInput.current?.click();
+											},
+											children: t("wallpaperPick")
+										}),
+										/* @__PURE__ */ (0, react_jsx_runtime.jsx)("button", {
+											type: "button",
+											className: `${skin_center_module_css_default.button} ${skin_center_module_css_default.buttonGhost}`,
+											disabled: wallpaper === "",
+											onClick: () => {
+												background.setWallpaper(null);
+											},
+											children: t("wallpaperRemove")
+										})
+									]
+								}),
+								/* @__PURE__ */ (0, react_jsx_runtime.jsxs)("div", {
+									className: skin_center_module_css_default.themeRow,
+									children: [/* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
+										className: skin_center_module_css_default.themeLabel,
+										children: t("wallpaperFit")
+									}), WALLPAPER_FITS.map((fit) => {
+										const labelKey = fit === "cover" ? "wallpaperFitCover" : fit === "contain" ? "wallpaperFitContain" : fit === "repeat" ? "wallpaperFitRepeat" : "wallpaperFitStretch";
+										return /* @__PURE__ */ (0, react_jsx_runtime.jsx)("button", {
+											type: "button",
+											className: `${skin_center_module_css_default.themeButton} ${wallpaperFit === fit ? skin_center_module_css_default.themeButtonActive : ""}`,
+											disabled: wallpaper === "",
+											onClick: () => {
+												background.setWallpaperFit(fit);
+											},
+											children: t(labelKey)
+										}, fit);
+									})]
+								}),
+								/* @__PURE__ */ (0, react_jsx_runtime.jsx)("p", {
+									className: skin_center_module_css_default.backgroundHint,
+									children: t("wallpaperHint")
+								})
+							]
+						}),
 						error !== null && /* @__PURE__ */ (0, react_jsx_runtime.jsx)("div", {
 							className: skin_center_module_css_default.error,
 							children: error
@@ -1247,232 +1710,6 @@ window.__ModuleLoader__.load({
 			});
 		}
 		//#endregion
-		//#region src/client/background.ts
-		/** The namespace string the Host registers (mirrors src/index.ts). */
-		const SKIN_BACKGROUND_NS = "skin-background";
-		/** Field of the background value inside the namespace section. */
-		const OPACITY_FIELD = "backgroundOpacity";
-		/** Field of the empty-conversation backdrop blur inside the namespace section. */
-		const BLUR_EMPTY_FIELD = "backgroundBlurEmpty";
-		/** Field of the with-content backdrop blur inside the namespace section. */
-		const BLUR_CONTENT_FIELD = "backgroundBlurContent";
-		/** CSS custom property written to document.body and read by backdrop skins. */
-		const SCRIM_VAR = "--dsw-skin-scrim";
-		/**
-		* Selector for a conversation message row inside the shell's center column.
-		* The `data-pane="conversation"` attribute is stamped by the dsh-web-ui-all
-		* compat shim on the center column; the _userRow / _compactionRow /
-		* _contextRow / _turnErrorRow suffixes are the official shell's CSS-module
-		* hashed message-row classes (hash prefix varies, suffix is stable). Stable
-		* like the repo's compat shim, not hash-dependent.
-		*/
-		const CONVERSATION_CONTENT_SELECTOR = [
-			"[data-pane=\"conversation\"] [class*=\"_userRow\"]",
-			"[data-pane=\"conversation\"] [class*=\"_compactionRow\"]",
-			"[data-pane=\"conversation\"] [class*=\"_contextRow\"]",
-			"[data-pane=\"conversation\"] [class*=\"_turnErrorRow\"]"
-		].join(", ");
-		/**
-		* Own the skin-background scope: read the latest occlusion + blur strengths,
-		* apply them to the body instantly, and persist changes through the settings
-		* scope.
-		*/
-		var BackgroundController = class {
-			enabledValue = true;
-			opacityValue = 0;
-			blurEmptyValue = 0;
-			blurContentValue = 0;
-			listeners = /* @__PURE__ */ new Set();
-			scope;
-			/** The fixed backdrop-filter element, present only while active blur > 0. */
-			blurElement = null;
-			/** The body MutationObserver, installed lazily once a blur is active. */
-			observer = null;
-			/** Pending requestAnimationFrame id for a coalesced recheck. */
-			rafId = null;
-			/** Guard: after dispose no scheduled work may reinstall anything. */
-			disposed = false;
-			/**
-			* @param scope - the bound skin-background settings scope.
-			*/
-			constructor(scope) {
-				this.scope = scope;
-				this.enabledValue = this.readEnabled();
-				this.opacityValue = this.readOpacity();
-				this.blurEmptyValue = this.readBlur(BLUR_EMPTY_FIELD);
-				this.blurContentValue = this.readBlur(BLUR_CONTENT_FIELD);
-				this.applyOcclusion();
-				this.syncBlur();
-				scope.subscribe(() => {
-					this.enabledValue = this.readEnabled();
-					this.opacityValue = this.readOpacity();
-					this.blurEmptyValue = this.readBlur(BLUR_EMPTY_FIELD);
-					this.blurContentValue = this.readBlur(BLUR_CONTENT_FIELD);
-					this.applyOcclusion();
-					this.syncBlur();
-					this.publish();
-				});
-			}
-			enabled() {
-				return this.enabledValue;
-			}
-			setEnabled(value) {
-				this.enabledValue = value;
-				this.applyOcclusion();
-				this.syncBlur();
-				this.publish();
-				this.scope.set("enabled", value);
-			}
-			opacity() {
-				return this.opacityValue;
-			}
-			blurEmpty() {
-				return this.blurEmptyValue;
-			}
-			blurContent() {
-				return this.blurContentValue;
-			}
-			subscribe(listener) {
-				this.listeners.add(listener);
-				return () => {
-					this.listeners.delete(listener);
-				};
-			}
-			set(opacity) {
-				const clamped = Math.max(0, Math.min(100, Math.round(opacity)));
-				this.opacityValue = clamped;
-				this.applyOcclusion();
-				this.publish();
-				this.scope.set(OPACITY_FIELD, clamped);
-			}
-			setBlurEmpty(value) {
-				const clamped = this.clampBlur(value);
-				this.blurEmptyValue = clamped;
-				this.ensureObserver();
-				this.syncBlur();
-				this.publish();
-				this.scope.set(BLUR_EMPTY_FIELD, clamped);
-			}
-			setBlurContent(value) {
-				const clamped = this.clampBlur(value);
-				this.blurContentValue = clamped;
-				this.ensureObserver();
-				this.syncBlur();
-				this.publish();
-				this.scope.set(BLUR_CONTENT_FIELD, clamped);
-			}
-			dispose() {
-				this.disposed = true;
-				if (this.rafId !== null) {
-					cancelAnimationFrame(this.rafId);
-					this.rafId = null;
-				}
-				this.removeBlurElement();
-				if (this.observer !== null) {
-					this.observer.disconnect();
-					this.observer = null;
-				}
-			}
-			/** The effective master-switch section value, defaulting to true when absent. */
-			readEnabled() {
-				const raw = this.scope.getSnapshot().value?.enabled;
-				return typeof raw !== "boolean" ? true : raw;
-			}
-			/** The effective occlusion section value, clamped 0-100, defaulting to 0. */
-			readOpacity() {
-				const raw = this.scope.getSnapshot().value?.backgroundOpacity;
-				if (typeof raw !== "number" || !Number.isFinite(raw)) return 0;
-				return Math.max(0, Math.min(100, raw));
-			}
-			/** The effective blur section value for one field, clamped 0-20, defaulting to 0. */
-			readBlur(field) {
-				const raw = this.scope.getSnapshot().value?.[field];
-				if (typeof raw !== "number" || !Number.isFinite(raw)) return 0;
-				return this.clampBlur(raw);
-			}
-			clampBlur(value) {
-				return Math.max(0, Math.min(20, Math.round(value)));
-			}
-			/** Write the current occlusion onto the body CSS variable (0..1 alpha). */
-			applyOcclusion() {
-				if (!this.enabledValue) {
-					document.body.style.removeProperty(SCRIM_VAR);
-					return;
-				}
-				document.body.style.setProperty(SCRIM_VAR, String(this.opacityValue / 100));
-			}
-			/**
-			* Apply the active blur: empty or with-content strength depending on the
-			* conversation state. A value > 0 ensures the fixed blur element exists
-			* with the matching backdrop-filter; 0 removes it.
-			*/
-			syncBlur() {
-				if (this.disposed) return;
-				if (!this.enabledValue) {
-					this.removeBlurElement();
-					return;
-				}
-				this.ensureObserver();
-				const active = this.hasConversationContent() ? this.blurContentValue : this.blurEmptyValue;
-				if (active > 0) this.ensureBlurElement(active);
-				else this.removeBlurElement();
-			}
-			/** True when the conversation pane hosts at least one message row. */
-			hasConversationContent() {
-				return document.querySelector(CONVERSATION_CONTENT_SELECTOR) !== null;
-			}
-			/** Create (if needed) and size the fixed backdrop-filter element. */
-			ensureBlurElement(active) {
-				if (this.blurElement === null) {
-					const element = document.createElement("div");
-					element.style.position = "fixed";
-					element.style.inset = "0";
-					element.style.zIndex = "-1";
-					element.style.pointerEvents = "none";
-					element.setAttribute("aria-hidden", "true");
-					this.blurElement = element;
-					document.body.appendChild(element);
-				}
-				const blur = "blur(" + active + "px)";
-				this.blurElement.style.backdropFilter = blur;
-				this.blurElement.style.setProperty("-webkit-backdrop-filter", blur);
-			}
-			/** Remove the fixed blur element, if present. */
-			removeBlurElement() {
-				if (this.blurElement === null) return;
-				this.blurElement.remove();
-				this.blurElement = null;
-			}
-			/**
-			* Install the MutationObserver on document.body only when either blur
-			* field is active, so a fully-disabled blur never pays the observation
-			* cost. Runs lazily on the first non-zero set.
-			*/
-			ensureObserver() {
-				if (this.disposed || this.observer !== null) return;
-				if (this.blurEmptyValue <= 0 && this.blurContentValue <= 0) return;
-				this.observer = new MutationObserver(() => this.scheduleRecheck());
-				this.observer.observe(document.body, {
-					childList: true,
-					subtree: true,
-					attributes: true,
-					attributeFilter: ["class"]
-				});
-			}
-			/** Coalesce burst mutations into one rAF-delayed recheck. */
-			scheduleRecheck() {
-				if (this.disposed || this.rafId !== null) return;
-				this.rafId = requestAnimationFrame(() => {
-					this.rafId = null;
-					if (this.disposed) return;
-					this.syncBlur();
-				});
-			}
-			publish() {
-				for (const listener of this.listeners) listener();
-			}
-		};
-		//#endregion
 		//#region src/client/locales.ts
 		const en = {
 			title: "Skin Center",
@@ -1503,7 +1740,17 @@ window.__ModuleLoader__.load({
 			backgroundBlurHint: "Applies a separate Gaussian blur to the backdrop for the empty conversation and the conversation with content; 0 disables.",
 			backgroundBlurInert: "Visible only with skins that paint a backdrop; the official default has none.",
 			backgroundHint: "Instantly veils the backdrop behind the panels — higher values obscure the art to help you focus.",
-			backgroundHintInert: "Only applies to skins that paint a backdrop (Blue Fantasy / Whale Song). Applies to the official default automatically once such a skin is active."
+			backgroundHintInert: "Only applies to skins that paint a backdrop (Blue Fantasy / Whale Song). Applies to the official default automatically once such a skin is active.",
+			customWallpaper: "Custom wallpaper",
+			wallpaperPick: "Choose image",
+			wallpaperRemove: "Remove wallpaper",
+			wallpaperFit: "Fit",
+			wallpaperFitCover: "Cover",
+			wallpaperFitContain: "Contain",
+			wallpaperFitRepeat: "Repeat",
+			wallpaperFitStretch: "Stretch",
+			wallpaperHint: "Set a local image as the page wallpaper. The occlusion slider above also darkens it. The image stays on this device only.",
+			wallpaperError: "Could not load that image — use a smaller PNG / JPEG / WebP file."
 		};
 		const zh = {
 			title: "皮肤中心",
@@ -1534,7 +1781,17 @@ window.__ModuleLoader__.load({
 			backgroundBlurHint: "对话为空与有内容时分别应用不同的背景高斯模糊强度，0 为关闭。",
 			backgroundBlurInert: "仅对带背景图插画的皮肤可见；官方默认无背景图。",
 			backgroundHint: "即时为面板背后的背景加遮罩——数值越高越能弱化插画，帮你集中注意力。",
-			backgroundHintInert: "仅对带背景图插画的皮肤（蓝色幻想 / 鲸吟）生效；官方默认无背景图，该滑块对这些皮肤自动生效。"
+			backgroundHintInert: "仅对带背景图插画的皮肤（蓝色幻想 / 鲸吟）生效；官方默认无背景图，该滑块对这些皮肤自动生效。",
+			customWallpaper: "自定义壁纸",
+			wallpaperPick: "选择图片",
+			wallpaperRemove: "移除壁纸",
+			wallpaperFit: "铺法",
+			wallpaperFitCover: "填充（铺满裁切）",
+			wallpaperFitContain: "完整（等比留白）",
+			wallpaperFitRepeat: "平铺",
+			wallpaperFitStretch: "拉伸",
+			wallpaperHint: "选择本地图片作为页面壁纸；上面的背景遮挡同样会压在壁纸上。图片仅保存在本机。",
+			wallpaperError: "无法加载该图片——请换一张较小的 PNG / JPEG / WebP 文件。"
 		};
 		//#endregion
 		//#region src/client/index.ts
@@ -1582,10 +1839,14 @@ window.__ModuleLoader__.load({
 					opacity: () => background.opacity(),
 					blurEmpty: () => background.blurEmpty(),
 					blurContent: () => background.blurContent(),
+					wallpaper: () => background.wallpaper(),
+					wallpaperFit: () => background.wallpaperFit(),
 					subscribe: (listener) => background.subscribe(listener),
 					set: (opacity) => background.set(opacity),
 					setBlurEmpty: (value) => background.setBlurEmpty(value),
 					setBlurContent: (value) => background.setBlurContent(value),
+					setWallpaper: (url) => background.setWallpaper(url),
+					setWallpaperFit: (fit) => background.setWallpaperFit(fit),
 					dispose: () => background.dispose()
 				}
 			});

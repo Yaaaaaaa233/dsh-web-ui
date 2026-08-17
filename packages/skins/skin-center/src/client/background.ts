@@ -46,6 +46,29 @@ export const DEFAULT_OPACITY = 0
 /** Default blur (0 = disabled) when the section carries none. */
 export const DEFAULT_BLUR = 0
 
+/**
+ * Wallpaper backing store: the chosen image is kept as a base64 data URL in
+ * localStorage (key scoped to this plugin). It lives on the device only and
+ * never crosses the settings transport — a multi-hundred-KB base64 string
+ * would risk exceeding the settings sync payload limits, while localStorage
+ * has no such constraint and survives reloads the same way the settings
+ * namespace does. The occlusion slider still applies to the wallpaper via
+ * the shared --dsw-skin-scrim variable (see applyWallpaper).
+ */
+export const WALLPAPER_STORAGE_KEY = 'dsh.skin.customWallpaper.v1'
+
+/** How the wallpaper image is fitted onto the page backdrop. */
+export type WallpaperFit = 'cover' | 'contain' | 'repeat' | 'stretch'
+
+/** All exported fit modes, in menu order. */
+export const WALLPAPER_FITS: WallpaperFit[] = ['cover', 'contain', 'repeat', 'stretch']
+
+/** The persisted wallpaper record. */
+interface WallpaperRecord {
+  url: string
+  fit: WallpaperFit
+}
+
 /** The face the skin-center card injects for the background control. */
 export interface SkinBackgroundHandle {
   /** Current master switch (true when the plugin is on). */
@@ -58,6 +81,10 @@ export interface SkinBackgroundHandle {
   blurEmpty(): number
   /** Current with-content backdrop blur 0-20 px. */
   blurContent(): number
+  /** Current custom wallpaper image (base64 data URL), empty when none. */
+  wallpaper(): string
+  /** Current wallpaper fit mode. */
+  wallpaperFit(): WallpaperFit
   /** Observe a change in the applied values. */
   subscribe(listener: () => void): () => void
   /** Apply + persist a new occlusion. */
@@ -66,6 +93,10 @@ export interface SkinBackgroundHandle {
   setBlurEmpty(value: number): void
   /** Apply + persist a new with-content backdrop blur (0-20 px). */
   setBlurContent(value: number): void
+  /** Set a custom wallpaper image (data URL) or clear it with null. */
+  setWallpaper(url: string | null): void
+  /** Apply + persist a new wallpaper fit mode. */
+  setWallpaperFit(fit: WallpaperFit): void
   /** Tear down the blur element and MutationObserver. */
   dispose(): void
 }
@@ -95,6 +126,10 @@ export class BackgroundController implements SkinBackgroundHandle {
   private opacityValue = DEFAULT_OPACITY
   private blurEmptyValue = DEFAULT_BLUR
   private blurContentValue = DEFAULT_BLUR
+  /** Current custom wallpaper image (base64 data URL), '' when none. */
+  private wallpaperUrl = ''
+  /** Current wallpaper fit mode. */
+  private wallpaperFitValue: WallpaperFit = 'cover'
   private readonly listeners = new Set<() => void>()
   private readonly scope: SettingsScope<{
     enabled?: boolean
@@ -104,6 +139,8 @@ export class BackgroundController implements SkinBackgroundHandle {
   }>
   /** The fixed backdrop-filter element, present only while active blur > 0. */
   private blurElement: HTMLDivElement | null = null
+  /** The fixed custom-wallpaper element, present only while a wallpaper is set. */
+  private wallpaperElement: HTMLDivElement | null = null
   /** The body MutationObserver, installed lazily once a blur is active. */
   private observer: MutationObserver | null = null
   /** Pending requestAnimationFrame id for a coalesced recheck. */
@@ -125,6 +162,8 @@ export class BackgroundController implements SkinBackgroundHandle {
     this.opacityValue = this.readOpacity()
     this.blurEmptyValue = this.readBlur(BLUR_EMPTY_FIELD)
     this.blurContentValue = this.readBlur(BLUR_CONTENT_FIELD)
+    this.readWallpaper()
+    this.applyWallpaper()
     this.applyOcclusion()
     this.syncBlur()
     scope.subscribe(() => {
@@ -132,6 +171,7 @@ export class BackgroundController implements SkinBackgroundHandle {
       this.opacityValue = this.readOpacity()
       this.blurEmptyValue = this.readBlur(BLUR_EMPTY_FIELD)
       this.blurContentValue = this.readBlur(BLUR_CONTENT_FIELD)
+      this.applyWallpaper()
       this.applyOcclusion()
       this.syncBlur()
       this.publish()
@@ -142,6 +182,7 @@ export class BackgroundController implements SkinBackgroundHandle {
 
   setEnabled(value: boolean): void {
     this.enabledValue = value
+    this.applyWallpaper()
     this.applyOcclusion()
     this.syncBlur()
     this.publish()
@@ -154,9 +195,27 @@ export class BackgroundController implements SkinBackgroundHandle {
 
   blurContent(): number { return this.blurContentValue }
 
+  wallpaper(): string { return this.wallpaperUrl }
+
+  wallpaperFit(): WallpaperFit { return this.wallpaperFitValue }
+
   subscribe(listener: () => void): () => void {
     this.listeners.add(listener)
     return () => { this.listeners.delete(listener) }
+  }
+
+  setWallpaper(url: string | null): void {
+    this.wallpaperUrl = typeof url === 'string' && url !== '' ? url : ''
+    this.persistWallpaper()
+    this.applyWallpaper()
+    this.publish()
+  }
+
+  setWallpaperFit(fit: WallpaperFit): void {
+    this.wallpaperFitValue = fit
+    this.persistWallpaper()
+    this.applyWallpaper()
+    this.publish()
   }
 
   set(opacity: number): void {
@@ -193,6 +252,7 @@ export class BackgroundController implements SkinBackgroundHandle {
       cancelAnimationFrame(this.rafId)
       this.rafId = null
     }
+    this.removeWallpaperElement()
     this.removeBlurElement()
     if (this.observer !== null) {
       this.observer.disconnect()
@@ -237,6 +297,106 @@ export class BackgroundController implements SkinBackgroundHandle {
       return
     }
     document.body.style.setProperty(SCRIM_VAR, String(this.opacityValue / 100))
+  }
+
+  /** Load the persisted wallpaper record into local state. */
+  private readWallpaper(): void {
+    let record: WallpaperRecord | null = null
+    try {
+      const raw = localStorage.getItem(WALLPAPER_STORAGE_KEY)
+      if (raw !== null) record = JSON.parse(raw) as WallpaperRecord
+    } catch {
+      record = null
+    }
+    this.wallpaperUrl = typeof record?.url === 'string' && record.url !== '' ? record.url : ''
+    this.wallpaperFitValue = WALLPAPER_FITS.includes(record?.fit as WallpaperFit)
+      ? (record?.fit as WallpaperFit)
+      : 'cover'
+  }
+
+  /** Persist the wallpaper record (or remove it when the image is cleared). */
+  private persistWallpaper(): void {
+    try {
+      if (this.wallpaperUrl === '') {
+        localStorage.removeItem(WALLPAPER_STORAGE_KEY)
+        return
+      }
+      const record: WallpaperRecord = { url: this.wallpaperUrl, fit: this.wallpaperFitValue }
+      localStorage.setItem(WALLPAPER_STORAGE_KEY, JSON.stringify(record))
+    } catch {
+      // Quota / storage disabled: the live wallpaper still shows for this
+      // session, persistence is best-effort.
+    }
+  }
+
+  /**
+   * Apply the custom wallpaper on a fixed backdrop element. The element sits
+   * at z-index -1, above the skin's own body painting but below all content,
+   * so a user wallpaper wins over the active skin's art without fighting its
+   * CSSOM writes. The occlusion slider is reused through --dsw-skin-scrim as a
+   * gradient inside the wallpaper's background stack (the variable is read
+   * live, so dragging the slider re-veils the wallpaper with no JS wiring).
+   * The blur element, appended after this one, samples the painted wallpaper
+   * behind it through backdrop-filter.
+   */
+  private applyWallpaper(): void {
+    if (this.disposed) return
+    if (!this.enabledValue || this.wallpaperUrl === '') {
+      this.removeWallpaperElement()
+      return
+    }
+    const element = this.ensureWallpaperElement()
+    const scrim = 'var(--dsw-skin-scrim, 0)'
+    element.style.backgroundImage =
+      'linear-gradient(rgba(10, 14, 30, ' + scrim + ') 0%, rgba(10, 14, 30, ' + scrim + ') 100%), url(' + this.wallpaperUrl + ')'
+    switch (this.wallpaperFitValue) {
+      case 'contain':
+        element.style.backgroundSize = 'contain'
+        element.style.backgroundRepeat = 'no-repeat'
+        element.style.backgroundPosition = 'center'
+        break
+      case 'repeat':
+        element.style.backgroundSize = 'auto'
+        element.style.backgroundRepeat = 'repeat'
+        element.style.backgroundPosition = 'left top'
+        break
+      case 'stretch':
+        element.style.backgroundSize = '100% 100%'
+        element.style.backgroundRepeat = 'no-repeat'
+        element.style.backgroundPosition = 'center'
+        break
+      case 'cover':
+      default:
+        element.style.backgroundSize = 'cover'
+        element.style.backgroundRepeat = 'no-repeat'
+        element.style.backgroundPosition = 'center'
+        break
+    }
+  }
+
+  /** Create (if needed) the fixed custom-wallpaper element. */
+  private ensureWallpaperElement(): HTMLDivElement {
+    if (this.wallpaperElement === null) {
+      const element = document.createElement('div')
+      element.style.position = 'fixed'
+      element.style.inset = '0'
+      element.style.zIndex = '-1'
+      element.style.pointerEvents = 'none'
+      element.setAttribute('aria-hidden', 'true')
+      this.wallpaperElement = element
+      // Insert before the blur element (if any) so the blur samples this
+      // wallpaper through its backdrop-filter.
+      if (this.blurElement !== null) document.body.insertBefore(element, this.blurElement)
+      else document.body.appendChild(element)
+    }
+    return this.wallpaperElement
+  }
+
+  /** Remove the fixed custom-wallpaper element, if present. */
+  private removeWallpaperElement(): void {
+    if (this.wallpaperElement === null) return
+    this.wallpaperElement.remove()
+    this.wallpaperElement = null
   }
 
   /**
