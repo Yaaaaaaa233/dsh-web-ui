@@ -188,15 +188,37 @@ export class UserSkinController implements UserSkinsHandle {
     }
   }
 
+  /** Darken a #rrggbb color toward black by ratio (0..1). */
+  private shadeDark(hex: string, ratio: number): string {
+    const n = parseInt(hex.slice(1), 16)
+    const r = Math.round(((n >> 16) & 255) * (1 - ratio))
+    const g = Math.round(((n >> 8) & 255) * (1 - ratio))
+    const b = Math.round((n & 255) * (1 - ratio))
+    return '#' + [r, g, b].map(c => c.toString(16).padStart(2, '0')).join('')
+  }
+
+  /** Lighten a #rrggbb color toward white by ratio (0..1). */
+  private shadeLight(hex: string, ratio: number): string {
+    const n = parseInt(hex.slice(1), 16)
+    const r = Math.round(((n >> 16) & 255) + (255 - ((n >> 16) & 255)) * ratio)
+    const g = Math.round(((n >> 8) & 255) + (255 - ((n >> 8) & 255)) * ratio)
+    const b = Math.round((n & 255) + (255 - (n & 255)) * ratio)
+    return '#' + [r, g, b].map(c => c.toString(16).padStart(2, '0')).join('')
+  }
+
   private buildCss(skin: UserSkin): string {
     const fit = this.fitCss(skin.fit)
     const font = FONT_PRESETS[skin.fontFamily]
     const size = skin.fontSize > 0 ? skin.fontSize + 'px' : ''
-    const brandHover = 'color-mix(in srgb, ' + skin.brand + ', black 18%)'
-    const brandDim = 'color-mix(in srgb, ' + skin.brand + ', white 78%)'
-    const scrim = 'rgba(10, 14, 30, calc(var(--dsw-skin-scrim, 0) + 0.12))'
+    const brandHover = this.shadeDark(skin.brand, 0.18)
+    const brandDim = this.shadeLight(skin.brand, 0.78)
+    // A constant dark veil keeps the wallpaper readable. Kept as a plain
+    // rgba literal (no calc/var arithmetic) and the data URL is quoted, so
+    // the background-image declaration always parses — an invalid one would
+    // drop the whole image and leave only the background-color.
+    const veil = 'linear-gradient(rgba(10, 14, 30, 0.16) 0%, rgba(10, 14, 30, 0.16) 100%)'
     const bgImage = skin.wallpaper !== ''
-      ? 'linear-gradient(' + scrim + ' 0%, ' + scrim + ' 100%), url(' + skin.wallpaper + ')'
+      ? veil + ', url("' + skin.wallpaper + '")'
       : 'linear-gradient(160deg, #eef1f9 0%, #dfe6f5 55%, #c9d5f0 100%)'
     let out = 'body[data-dsh-user-skin]{'
     if (font !== '') out += 'font-family:' + font + ';'
@@ -206,16 +228,16 @@ export class UserSkinController implements UserSkinsHandle {
     out += '--dsw-alias-button-primary-hover:' + brandHover + ';'
     out += '--dsw-alias-button-primary-dimmed:' + brandDim + ';'
     if (skin.text !== '') out += '--dsw-alias-label-primary:' + skin.text + ';'
-    out += '--dsw-alias-bg-base:rgba(244,246,252,0.55);'
-    out += '--dsw-alias-bg-layer-1:rgba(248,250,254,0.6);'
-    out += '--dsw-alias-bg-layer-2:rgba(238,242,250,0.64);'
-    out += '--dsw-alias-bg-layer-3:rgba(226,232,248,0.7);'
-    out += '--dsw-alias-bg-overlay:rgba(245,247,253,0.86);'
-    out += '--dsw-alias-bg-multi-select:rgba(214,224,252,0.78);'
+    out += '--dsw-alias-bg-base:rgba(244,246,252,0.45);'
+    out += '--dsw-alias-bg-layer-1:rgba(248,250,254,0.5);'
+    out += '--dsw-alias-bg-layer-2:rgba(238,242,250,0.55);'
+    out += '--dsw-alias-bg-layer-3:rgba(226,232,248,0.62);'
+    out += '--dsw-alias-bg-overlay:rgba(245,247,253,0.82);'
+    out += '--dsw-alias-bg-multi-select:rgba(214,224,252,0.7);'
     out += '--dsw-alias-bg-skeleton:rgba(15,23,42,0.05);'
-    out += '--dsw-specific-sidebar-fill:rgba(245,247,253,0.6);'
-    out += '--dsw-specific-selector:rgba(230,236,250,0.82);'
-    out += '--dsw-specific-menu:rgba(250,251,254,0.9);'
+    out += '--dsw-specific-sidebar-fill:rgba(245,247,253,0.5);'
+    out += '--dsw-specific-selector:rgba(230,236,250,0.75);'
+    out += '--dsw-specific-menu:rgba(250,251,254,0.88);'
     out += '--dsw-alias-border-l1:rgba(28,42,99,0.12);'
     out += '--dsw-alias-border-l2:rgba(28,42,99,0.18);'
     out += '--dsw-alias-border-l3:rgba(28,42,99,0.26);'
@@ -224,17 +246,17 @@ export class UserSkinController implements UserSkinsHandle {
     out += 'background-repeat:' + fit.repeat + ';'
     out += 'background-position:' + fit.position + ';'
     out += 'background-attachment:fixed;'
-    out += 'background-color:#eef1f9;}'
+    out += 'background-color:#cfd6ea;}'
     out += 'body[data-dsh-user-skin][data-ds-dark-theme]{'
-    out += '--dsw-alias-bg-base:rgba(14,18,32,0.5);'
-    out += '--dsw-alias-bg-layer-1:rgba(20,26,44,0.6);'
-    out += '--dsw-alias-bg-layer-2:rgba(26,33,54,0.66);'
-    out += '--dsw-alias-bg-layer-3:rgba(34,42,68,0.72);'
-    out += '--dsw-alias-bg-overlay:rgba(20,26,44,0.88);'
-    out += '--dsw-alias-bg-multi-select:rgba(44,60,110,0.8);'
-    out += '--dsw-specific-sidebar-fill:rgba(22,28,46,0.62);'
-    out += '--dsw-specific-selector:rgba(30,38,64,0.84);'
-    out += '--dsw-specific-menu:rgba(24,31,52,0.92);'
+    out += '--dsw-alias-bg-base:rgba(14,18,32,0.42);'
+    out += '--dsw-alias-bg-layer-1:rgba(20,26,44,0.52);'
+    out += '--dsw-alias-bg-layer-2:rgba(26,33,54,0.58);'
+    out += '--dsw-alias-bg-layer-3:rgba(34,42,68,0.64);'
+    out += '--dsw-alias-bg-overlay:rgba(20,26,44,0.84);'
+    out += '--dsw-alias-bg-multi-select:rgba(44,60,110,0.75);'
+    out += '--dsw-specific-sidebar-fill:rgba(22,28,46,0.55);'
+    out += '--dsw-specific-selector:rgba(30,38,64,0.78);'
+    out += '--dsw-specific-menu:rgba(24,31,52,0.88);'
     out += '--dsw-alias-border-l1:rgba(160,180,230,0.14);'
     out += '--dsw-alias-border-l2:rgba(160,180,230,0.2);'
     out += '--dsw-alias-border-l3:rgba(160,180,230,0.3);'
