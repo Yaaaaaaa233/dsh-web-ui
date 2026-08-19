@@ -1,55 +1,53 @@
 /**
  * User-defined skins for the skin center: a locally-created skin (wallpaper +
  * font family/size + accent & text colors) that shows in the skin list beside
- * the built-in presets and can be applied or deleted by the user. Persisted in
- * localStorage (device-local only, never sent anywhere).
+ * the built-in presets and can be applied or deleted by the user.
+ *
+ * Persistence is host-side: wallpapers are stored as binary files and the skin
+ * metadata + active id in a JSON ledger under the profile, so they survive
+ * restarts and do not depend on the browser origin/port (unlike localStorage).
+ * The browser half loads the list on boot and writes changes through the
+ * /api/skin-center/user-skins routes.
  *
  * Applying injects a stylesheet scoped to `body[data-dsh-user-skin]` that makes
  * the shell panels translucent so the chosen wallpaper shows behind them — the
- * same layering the backdrop skins (blue-fantasy / whale-song) use, which a
- * plain body background cannot achieve on the official default look.
+ * same layering the backdrop skins use.
  */
 
 /** How the wallpaper image is fitted onto the page backdrop. */
 export type WallpaperFit = 'cover' | 'contain' | 'repeat' | 'stretch'
 
-/** A single user-created skin. */
+/** A single user-created skin. `wallpaper` is a base64 data URL while being
+ *  edited, and a same-origin server URL once saved to the host. */
 export interface UserSkin {
   id: string
   name: string
-  /** Base64 data URL of the wallpaper; empty means a default gradient. */
+  /** Wallpaper source: data URL (just picked / in the editor) or a server URL
+   *  (after saving). Empty means no wallpaper. */
   wallpaper: string
   fit: WallpaperFit
-  /** Global font family preset; 'default' leaves the theme font untouched. */
   fontFamily: 'default' | 'sans' | 'serif' | 'mono'
-  /** Base font size in px (0 = leave the theme size untouched). */
   fontSize: number
-  /** Accent (brand) color, #rrggbb. */
   brand: string
-  /** Primary text color, #rrggbb; empty keeps the theme default. */
   text: string
   createdAt: number
 }
 
-const STORE_KEY = 'dsh.skin.userSkins.v1'
-const ACTIVE_KEY = 'dsh.skin.activeUserSkin.v1'
+const API = '/api/skin-center'
 const STYLE_TAG_ID = 'user-skin-style'
 
 /** The face the skin-center card injects for the user-skin section. */
 export interface UserSkinsHandle {
-  /** All user skins (stable reference for useSyncExternalStore). */
   skins(): UserSkin[]
-  /** Id of the active user skin, or null when none is applied. */
   activeId(): string | null
   subscribe(listener: () => void): () => void
-  /** Build a fresh, unsaved skin ready for the editor. */
   newSkin(): UserSkin
-  /** Insert or update a skin. */
-  save(skin: UserSkin): void
-  /** Remove a skin (also clears it if it was active). */
-  remove(id: string): void
-  /** Apply a user skin (null clears it). */
-  apply(id: string | null): void
+  /** Persist (insert or update) a skin; resolves true on success. */
+  save(skin: UserSkin): Promise<boolean>
+  /** Delete a skin (also clears it if it was active). */
+  remove(id: string): Promise<void>
+  /** Set the active user skin (null clears); resolves after persisting. */
+  apply(id: string | null): Promise<void>
   /** Tear down any injected styling. */
   dispose(): void
 }
@@ -61,8 +59,7 @@ const FONT_PRESETS: Record<UserSkin['fontFamily'], string> = {
   mono: "ui-monospace, 'SF Mono', Menlo, Consolas, monospace",
 }
 
-/** Own the user-skin ledger: load it, keep it immutable, re-apply the active
- *  skin on construction (boot). */
+/** Own the user-skin ledger client-side; loads from the host on construction. */
 export class UserSkinController implements UserSkinsHandle {
   private list: UserSkin[] = []
   private activeIdValue = ''
@@ -70,9 +67,7 @@ export class UserSkinController implements UserSkinsHandle {
   private styleTag: HTMLStyleElement | null = null
 
   constructor() {
-    this.list = this.readList()
-    this.activeIdValue = this.readActive()
-    this.applyStyle(this.find(this.activeIdValue))
+    void this.load()
   }
 
   skins(): UserSkin[] { return this.list }
@@ -98,36 +93,87 @@ export class UserSkinController implements UserSkinsHandle {
     }
   }
 
-  save(skin: UserSkin): void {
-    const idx = this.list.findIndex(s => s.id === skin.id)
-    const next = this.list.slice()
-    if (idx === -1) next.push(skin)
-    else next[idx] = skin
-    this.list = next
-    this.persistList()
-    if (this.activeIdValue === skin.id) this.applyStyle(skin)
-    this.publish()
+  async save(skin: UserSkin): Promise<boolean> {
+    // Decide what to send for the wallpaper: an empty string clears it, a data
+    // URL replaces it, and an unchanged server URL keeps the stored file.
+    let wallpaperData: string | undefined
+    if (skin.wallpaper === '') wallpaperData = ''
+    else if (skin.wallpaper.startsWith('data:')) wallpaperData = skin.wallpaper
+    try {
+      const res = await fetch(`${API}/user-skins/save`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          skin: {
+            id: skin.id,
+            name: skin.name,
+            fit: skin.fit,
+            fontFamily: skin.fontFamily,
+            fontSize: skin.fontSize,
+            brand: skin.brand,
+            text: skin.text,
+            createdAt: skin.createdAt,
+          },
+          wallpaperData,
+        }),
+      })
+      const payload = await res.json().catch(() => null) as { ok?: boolean; skin?: UserSkin } | null
+      if (!res.ok || payload?.ok !== true || payload.skin === undefined) return false
+      const saved = payload.skin
+      const index = this.list.findIndex(s => s.id === saved.id)
+      const next = this.list.slice()
+      if (index === -1) next.push(saved)
+      else next[index] = saved
+      this.list = next
+      if (this.activeIdValue === saved.id) this.applyStyle(saved)
+      this.publish()
+      return true
+    } catch {
+      return false
+    }
   }
 
-  remove(id: string): void {
+  async remove(id: string): Promise<void> {
+    try {
+      await fetch(`${API}/user-skins/delete`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ id }),
+      })
+    } catch { /* ignore */ }
     this.list = this.list.filter(s => s.id !== id)
-    this.persistList()
     if (this.activeIdValue === id) {
       this.activeIdValue = ''
-      try { localStorage.removeItem(ACTIVE_KEY) } catch { /* best-effort */ }
       this.applyStyle(null)
     }
     this.publish()
   }
 
-  apply(id: string | null): void {
+  async apply(id: string | null): Promise<void> {
     this.activeIdValue = id ?? ''
     try {
-      if (this.activeIdValue === '') localStorage.removeItem(ACTIVE_KEY)
-      else localStorage.setItem(ACTIVE_KEY, this.activeIdValue)
-    } catch { /* best-effort */ }
+      await fetch(`${API}/user-skins/active`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ id: this.activeIdValue === '' ? null : this.activeIdValue }),
+      })
+    } catch { /* ignore */ }
     this.applyStyle(this.find(this.activeIdValue))
     this.publish()
+  }
+
+  /** Load the persisted ledger and re-apply the active skin (boot). */
+  private async load(): Promise<void> {
+    try {
+      const res = await fetch(`${API}/user-skins`, { cache: 'no-store' })
+      const payload = await res.json().catch(() => null) as { ok?: boolean; active?: string | null; skins?: UserSkin[] } | null
+      if (payload?.ok === true && Array.isArray(payload.skins)) {
+        this.list = payload.skins
+        this.activeIdValue = typeof payload.active === 'string' ? payload.active : ''
+        this.applyStyle(this.find(this.activeIdValue))
+        this.publish()
+      }
+    } catch { /* keep defaults */ }
   }
 
   dispose(): void { this.applyStyle(null) }
@@ -136,30 +182,11 @@ export class UserSkinController implements UserSkinsHandle {
     return this.list.find(s => s.id === id)
   }
 
-  private readList(): UserSkin[] {
-    try {
-      const raw = localStorage.getItem(STORE_KEY)
-      if (raw === null) return []
-      const parsed = JSON.parse(raw) as unknown
-      return Array.isArray(parsed) ? parsed as UserSkin[] : []
-    } catch {
-      return []
-    }
-  }
-
-  private readActive(): string {
-    try { return localStorage.getItem(ACTIVE_KEY) ?? '' } catch { return '' }
-  }
-
-  private persistList(): void {
-    try { localStorage.setItem(STORE_KEY, JSON.stringify(this.list)) } catch { /* best-effort */ }
-  }
-
   /**
    * Inject (or update) the stylesheet that renders the user skin. A passed-in
-   * null or an emptied active id tears the look down. Before writing, any
-   * inline backdrop the active preset painted on body is dropped so the user
-   * wallpaper (stylesheet) is not overridden by the preset's CSSOM inline art.
+   * null or an emptied active id tears the look down. Any inline backdrop the
+   * active preset painted on body is dropped so the user wallpaper (the
+   * stylesheet's url) is not overridden by the preset's CSSOM inline art.
    */
   private applyStyle(skin: UserSkin | null | undefined): void {
     if (skin == null) {
@@ -188,34 +215,12 @@ export class UserSkinController implements UserSkinsHandle {
     }
   }
 
-  /** Darken a #rrggbb color toward black by ratio (0..1). */
-  private shadeDark(hex: string, ratio: number): string {
-    const n = parseInt(hex.slice(1), 16)
-    const r = Math.round(((n >> 16) & 255) * (1 - ratio))
-    const g = Math.round(((n >> 8) & 255) * (1 - ratio))
-    const b = Math.round((n & 255) * (1 - ratio))
-    return '#' + [r, g, b].map(c => c.toString(16).padStart(2, '0')).join('')
-  }
-
-  /** Lighten a #rrggbb color toward white by ratio (0..1). */
-  private shadeLight(hex: string, ratio: number): string {
-    const n = parseInt(hex.slice(1), 16)
-    const r = Math.round(((n >> 16) & 255) + (255 - ((n >> 16) & 255)) * ratio)
-    const g = Math.round(((n >> 8) & 255) + (255 - ((n >> 8) & 255)) * ratio)
-    const b = Math.round((n & 255) + (255 - (n & 255)) * ratio)
-    return '#' + [r, g, b].map(c => c.toString(16).padStart(2, '0')).join('')
-  }
-
   private buildCss(skin: UserSkin): string {
     const fit = this.fitCss(skin.fit)
     const font = FONT_PRESETS[skin.fontFamily]
     const size = skin.fontSize > 0 ? skin.fontSize + 'px' : ''
     const brandHover = this.shadeDark(skin.brand, 0.18)
     const brandDim = this.shadeLight(skin.brand, 0.78)
-    // A constant dark veil keeps the wallpaper readable. Kept as a plain
-    // rgba literal (no calc/var arithmetic) and the data URL is quoted, so
-    // the background-image declaration always parses — an invalid one would
-    // drop the whole image and leave only the background-color.
     const veil = 'linear-gradient(rgba(10, 14, 30, 0.16) 0%, rgba(10, 14, 30, 0.16) 100%)'
     const bgImage = skin.wallpaper !== ''
       ? veil + ', url("' + skin.wallpaper + '")'
@@ -263,6 +268,22 @@ export class UserSkinController implements UserSkinsHandle {
     out += '}'
     out += 'body[data-dsh-user-skin] [id=root]{background:transparent;}'
     return out
+  }
+
+  private shadeDark(hex: string, ratio: number): string {
+    const n = parseInt(hex.slice(1), 16)
+    const r = Math.round(((n >> 16) & 255) * (1 - ratio))
+    const g = Math.round(((n >> 8) & 255) * (1 - ratio))
+    const b = Math.round((n & 255) * (1 - ratio))
+    return '#' + [r, g, b].map(c => c.toString(16).padStart(2, '0')).join('')
+  }
+
+  private shadeLight(hex: string, ratio: number): string {
+    const n = parseInt(hex.slice(1), 16)
+    const r = Math.round(((n >> 16) & 255) + (255 - ((n >> 16) & 255)) * ratio)
+    const g = Math.round(((n >> 8) & 255) + (255 - ((n >> 8) & 255)) * ratio)
+    const b = Math.round((n & 255) + (255 - (n & 255)) * ratio)
+    return '#' + [r, g, b].map(c => c.toString(16).padStart(2, '0')).join('')
   }
 
   private fitCss(fit: WallpaperFit): { size: string; repeat: string; position: string } {

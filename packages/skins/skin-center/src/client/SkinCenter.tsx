@@ -693,7 +693,9 @@ export function SkinCenter({ t, controller, theme, userSkins, background }: Skin
                             type="button"
                             className={`${css.button} ${css.buttonPrimary}`}
                             disabled={draft.name.trim() === ''}
-                            onClick={() => { userSkins.save(draft); setDraft(null) }}
+                            onClick={() => {
+                              void userSkins.save(draft).then(ok => { if (ok) setDraft(null) })
+                            }}
                           >
                             {t('save')}
                           </button>

@@ -906,6 +906,154 @@ function currentSkin(patch, opts = {}) {
 	return currentActive(activePatch, registryWithProfileWiring(registry, paths.profileModulesDir, paths.profileManifestPath)) ?? "none";
 }
 //#endregion
+//#region src/user-skins-store.ts
+/**
+* Host-side persistence for user-defined skins: each wallpaper is stored as a
+* standalone binary file (like a skin's bundled art asset), while the skin
+* metadata and the active skin id live in one small JSON ledger under the
+* active profile. Both are stored on disk under the profile's data dir, so
+* they survive restarts and are independent of the browser origin/port.
+*
+* Layout under `<profileDir>/skin-center-user-skins/`:
+*   user-skins.json         metadata ledger (skins + active id)
+*   wallpapers/<id>.<ext>   one binary wallpaper per skin
+*
+* Writes are atomic (temp file + rename) so a crash can never leave a
+* half-written ledger or wallpaper.
+*/
+/** Ledger directory name under the active profile dir. */
+const DATA_DIR_NAME = "skin-center-user-skins";
+const ID_RE = /^[a-z0-9-]+$/;
+const MIME_EXT = {
+	"image/webp": "webp",
+	"image/jpeg": "jpeg",
+	"image/png": "png",
+	"image/gif": "gif"
+};
+function dataDir() {
+	return join(dirname(resolvePaths().patchPath), DATA_DIR_NAME);
+}
+function ledgerFile() {
+	return join(dataDir(), "user-skins.json");
+}
+function wallpapersDir() {
+	return join(dataDir(), "wallpapers");
+}
+function wallpaperFile(id, ext) {
+	return join(wallpapersDir(), `${id}.${ext}`);
+}
+/** Safely build the wallpaper file path for an id already matched to a skin. */
+function wallpaperFilePathFor(id) {
+	if (!ID_RE.test(id)) return null;
+	const skin = readDoc().skins.find((s) => s.id === id);
+	if (skin === void 0 || skin.ext === "") return null;
+	const path = wallpaperFile(id, skin.ext);
+	return statSync(path, { throwIfNoEntry: false }) ? path : null;
+}
+/** Parse the media type out of a data URL (e.g. "image/webp;base64,..."). */
+function extOfDataUrl(dataUrl) {
+	const match = /^data:([a-z0-9/+-]+);base64,/.exec(dataUrl);
+	if (match === null) return null;
+	return MIME_EXT[match[1].toLowerCase()] ?? null;
+}
+function base64OfDataUrl(dataUrl) {
+	const comma = dataUrl.indexOf(";base64,");
+	return comma === -1 ? "" : dataUrl.slice(comma + 8);
+}
+function readDoc() {
+	try {
+		const raw = readFileSync(ledgerFile(), "utf8");
+		const doc = JSON.parse(raw);
+		if (Array.isArray(doc?.skins)) return {
+			active: typeof doc.active === "string" && doc.active !== "" ? doc.active : null,
+			skins: doc.skins
+		};
+	} catch {}
+	return {
+		active: null,
+		skins: []
+	};
+}
+/** Atomic write: sibling temp file then rename (never a half-written ledger). */
+function writeDoc(doc) {
+	const dir = dataDir();
+	mkdirSync(dir, { recursive: true });
+	const tmp = join(dir, `user-skins.json.tmp-${process.pid}`);
+	writeFileSync(tmp, JSON.stringify(doc, null, 2));
+	renameSync(tmp, ledgerFile());
+}
+/** All user-skin metadata + the active id (for reading on boot). */
+function listUserSkins() {
+	return readDoc();
+}
+/**
+* Insert or update a skin. When `wallpaperData` (a base64 data URL) is given,
+* the wallpaper binary is (re)written and the metadata extension updated;
+* otherwise an existing wallpaper file is kept (metadata ext preserved).
+* @throws on an unsupported id or wallpaper format.
+*/
+function saveUserSkin(input, wallpaperData) {
+	if (!ID_RE.test(input.id)) throw new Error("invalid-skin-id");
+	const doc = readDoc();
+	let ext = "";
+	if (typeof wallpaperData === "string" && wallpaperData !== "") {
+		const nextExt = extOfDataUrl(wallpaperData);
+		if (nextExt === null) throw new Error("unsupported-wallpaper-format");
+		mkdirSync(wallpapersDir(), { recursive: true });
+		const bytes = Buffer.from(base64OfDataUrl(wallpaperData), "base64");
+		const final = wallpaperFile(input.id, nextExt);
+		const tmp = final + `.tmp-${process.pid}`;
+		writeFileSync(tmp, bytes);
+		renameSync(tmp, final);
+		const existing = doc.skins.find((s) => s.id === input.id);
+		if (existing?.ext !== void 0 && existing.ext !== "" && existing.ext !== nextExt) try {
+			unlinkSync(wallpaperFile(input.id, existing.ext));
+		} catch {}
+		ext = nextExt;
+	} else if (wallpaperData === "") {
+		const existing = doc.skins.find((s) => s.id === input.id);
+		if (existing?.ext !== void 0 && existing.ext !== "") try {
+			unlinkSync(wallpaperFile(input.id, existing.ext));
+		} catch {}
+		ext = "";
+	} else ext = doc.skins.find((s) => s.id === input.id)?.ext ?? "";
+	const record = {
+		id: input.id,
+		name: input.name,
+		fit: input.fit,
+		fontFamily: input.fontFamily,
+		fontSize: input.fontSize,
+		brand: input.brand,
+		text: input.text,
+		createdAt: input.createdAt,
+		ext
+	};
+	const index = doc.skins.findIndex((s) => s.id === input.id);
+	if (index === -1) doc.skins.push(record);
+	else doc.skins[index] = record;
+	writeDoc(doc);
+	return record;
+}
+/** Remove a skin and its wallpaper file; clears active when it was active. */
+function deleteUserSkin(id) {
+	if (!ID_RE.test(id)) throw new Error("invalid-skin-id");
+	const doc = readDoc();
+	const index = doc.skins.findIndex((s) => s.id === id);
+	if (index === -1) return;
+	const [removed] = doc.skins.splice(index, 1);
+	if (removed.ext !== "") try {
+		unlinkSync(wallpaperFile(id, removed.ext));
+	} catch {}
+	if (doc.active === id) doc.active = null;
+	writeDoc(doc);
+}
+/** Persist which user skin is active (null clears). */
+function setActiveUserSkin(id) {
+	const doc = readDoc();
+	doc.active = id !== null && ID_RE.test(id) && doc.skins.some((s) => s.id === id) ? id : null;
+	writeDoc(doc);
+}
+//#endregion
 //#region src/routes.ts
 /**
 * Skin-center HTTP routes — the browser half talks to the host through plain
@@ -999,6 +1147,30 @@ function readJsonBody(req) {
 				reject(/* @__PURE__ */ new Error("invalid-json"));
 			}
 		});
+		req.on("error", reject);
+	});
+}
+/**
+* Read a raw request body up to a byte budget (used for the user-skin save,
+* whose wallpaper payload exceeds the 64KB JSON-body cap).
+* @param req - the request.
+* @param limit - maximum accepted bytes.
+* @returns the raw body buffer.
+*/
+function readRawBody(req, limit) {
+	return new Promise((resolve, reject) => {
+		const chunks = [];
+		let size = 0;
+		req.on("data", (chunk) => {
+			size += chunk.length;
+			if (size > limit) {
+				reject(/* @__PURE__ */ new Error("body-too-large"));
+				req.destroy();
+				return;
+			}
+			chunks.push(chunk);
+		});
+		req.on("end", () => resolve(Buffer.concat(chunks)));
 		req.on("error", reject);
 	});
 }
@@ -1154,6 +1326,75 @@ function bundleRoute() {
 		}
 	};
 }
+/** Map a stored skin meta to its client shape, adding the wallpaper URL. */
+function withWallpaperUrl(meta) {
+	return {
+		...meta,
+		wallpaper: meta.ext !== "" ? `${SKIN_CENTER_API_PREFIX}/user-skins/wallpaper/${meta.id}` : ""
+	};
+}
+/** Content type for a wallpaper file extension. */
+const WALLPAPER_CONTENT_TYPE = {
+	webp: "image/webp",
+	jpeg: "image/jpeg",
+	png: "image/png",
+	gif: "image/gif"
+};
+/**
+* Serve a stored user-skin wallpaper binary (same-origin). The id is checked
+* against the ledger, so the route cannot be walked off the wallpapers dir.
+* @returns the prefix route (matches /api/skin-center/user-skins/wallpaper/<id>).
+*/
+function wallpaperRoute() {
+	const prefix = `${SKIN_CENTER_API_PREFIX}/user-skins/wallpaper`;
+	return {
+		kind: "prefix",
+		path: prefix,
+		handler: (req, res) => {
+			if (!requireMethod(req, res, "GET")) return;
+			if (!requireSameOrigin(req, res)) return;
+			let id;
+			try {
+				id = decodeURIComponent(new URL(req.url ?? "/", "http://x").pathname.slice(prefix.length + 1));
+			} catch {
+				json(res, 400, {
+					ok: false,
+					error: "invalid-skin-id"
+				});
+				return;
+			}
+			if (!/^[a-z0-9-]+$/.test(id)) {
+				json(res, 400, {
+					ok: false,
+					error: "invalid-skin-id"
+				});
+				return;
+			}
+			try {
+				const path = wallpaperFilePathFor(id);
+				if (path === null) {
+					json(res, 404, {
+						ok: false,
+						error: "wallpaper-not-found"
+					});
+					return;
+				}
+				const ext = path.slice(path.lastIndexOf(".") + 1).toLowerCase();
+				const type = WALLPAPER_CONTENT_TYPE[ext] ?? "application/octet-stream";
+				res.writeHead(200, {
+					"content-type": type,
+					"cache-control": "no-store"
+				});
+				res.end(readFileSync(path));
+			} catch (error) {
+				json(res, 500, {
+					ok: false,
+					error: error instanceof Error ? error.message : String(error)
+				});
+			}
+		}
+	};
+}
 /**
 * Build the skin-center route family.
 * @param deps - optional runner override (tests).
@@ -1186,6 +1427,69 @@ function makeSkinCenterRoutes(deps = {}) {
 			active: await current()
 		})),
 		bundleRoute(),
+		wallpaperRoute(),
+		getRoute(`${SKIN_CENTER_API_PREFIX}/user-skins`, async () => {
+			const { active, skins } = listUserSkins();
+			return {
+				ok: true,
+				active,
+				skins: skins.map(withWallpaperUrl)
+			};
+		}),
+		{
+			kind: "exact",
+			path: `${SKIN_CENTER_API_PREFIX}/user-skins/save`,
+			handler: (req, res) => {
+				if (!requireMethod(req, res, "POST")) return Promise.resolve();
+				if (!requireSameOrigin(req, res)) return Promise.resolve();
+				return readRawBody(req, 20 * 1024 * 1024).then((buffer) => {
+					let payload;
+					try {
+						payload = JSON.parse(buffer.toString("utf8"));
+					} catch {
+						throw new Error("invalid-json");
+					}
+					const skin = payload?.skin ?? {};
+					if (typeof skin.id !== "string" || skin.id === "") throw new Error("invalid-skin-id");
+					let wallpaperData;
+					if (typeof payload?.wallpaperData === "string") wallpaperData = payload.wallpaperData;
+					return {
+						ok: true,
+						skin: withWallpaperUrl(saveUserSkin({
+							id: skin.id,
+							name: skin.name ?? "自定义皮肤",
+							fit: skin.fit ?? "cover",
+							fontFamily: skin.fontFamily ?? "default",
+							fontSize: typeof skin.fontSize === "number" ? skin.fontSize : 0,
+							brand: skin.brand ?? "#4a5fa8",
+							text: skin.text ?? "",
+							createdAt: typeof skin.createdAt === "number" ? skin.createdAt : Date.now()
+						}, wallpaperData))
+					};
+				}, (error) => {
+					json(res, 400, {
+						ok: false,
+						error: error instanceof Error ? error.message : String(error)
+					});
+				}).then((value) => json(res, 200, value), (error) => {
+					json(res, 400, {
+						ok: false,
+						error: error instanceof Error ? error.message : String(error)
+					});
+				});
+			}
+		},
+		postRoute(`${SKIN_CENTER_API_PREFIX}/user-skins/delete`, async (body) => {
+			const id = body.id;
+			if (typeof id !== "string" || id === "") throw new Error("invalid-skin-id");
+			deleteUserSkin(id);
+			return { ok: true };
+		}),
+		postRoute(`${SKIN_CENTER_API_PREFIX}/user-skins/active`, async (body) => {
+			if (body.id !== null && body.id !== void 0 && typeof body.id !== "string") throw new Error("invalid-skin-id");
+			setActiveUserSkin(typeof body.id === "string" ? body.id : null);
+			return { ok: true };
+		}),
 		postRoute(`${SKIN_CENTER_API_PREFIX}/apply`, async (body) => {
 			const official = body.official === true;
 			const skin = body.skin;

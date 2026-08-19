@@ -1491,8 +1491,9 @@ window.__ModuleLoader__.load({
 												className: `${skin_center_module_css_default.button} ${skin_center_module_css_default.buttonPrimary}`,
 												disabled: draft.name.trim() === "",
 												onClick: () => {
-													userSkins.save(draft);
-													setDraft(null);
+													userSkins.save(draft).then((ok) => {
+														if (ok) setDraft(null);
+													});
 												},
 												children: t("save")
 											}), /* @__PURE__ */ (0, react_jsx_runtime.jsx)("button", {
@@ -2038,8 +2039,7 @@ window.__ModuleLoader__.load({
 		};
 		//#endregion
 		//#region src/client/user-skins.ts
-		const STORE_KEY = "dsh.skin.userSkins.v1";
-		const ACTIVE_KEY = "dsh.skin.activeUserSkin.v1";
+		const API = "/api/skin-center";
 		const STYLE_TAG_ID = "user-skin-style";
 		const FONT_PRESETS = {
 			default: "",
@@ -2047,17 +2047,14 @@ window.__ModuleLoader__.load({
 			serif: "Georgia, 'Times New Roman', 'Songti SC', serif",
 			mono: "ui-monospace, 'SF Mono', Menlo, Consolas, monospace"
 		};
-		/** Own the user-skin ledger: load it, keep it immutable, re-apply the active
-		*  skin on construction (boot). */
+		/** Own the user-skin ledger client-side; loads from the host on construction. */
 		var UserSkinController = class {
 			list = [];
 			activeIdValue = "";
 			listeners = /* @__PURE__ */ new Set();
 			styleTag = null;
 			constructor() {
-				this.list = this.readList();
-				this.activeIdValue = this.readActive();
-				this.applyStyle(this.find(this.activeIdValue));
+				this.load();
 			}
 			skins() {
 				return this.list;
@@ -2084,36 +2081,81 @@ window.__ModuleLoader__.load({
 					createdAt: Date.now()
 				};
 			}
-			save(skin) {
-				const idx = this.list.findIndex((s) => s.id === skin.id);
-				const next = this.list.slice();
-				if (idx === -1) next.push(skin);
-				else next[idx] = skin;
-				this.list = next;
-				this.persistList();
-				if (this.activeIdValue === skin.id) this.applyStyle(skin);
-				this.publish();
+			async save(skin) {
+				let wallpaperData;
+				if (skin.wallpaper === "") wallpaperData = "";
+				else if (skin.wallpaper.startsWith("data:")) wallpaperData = skin.wallpaper;
+				try {
+					const res = await fetch(`${API}/user-skins/save`, {
+						method: "POST",
+						headers: { "content-type": "application/json" },
+						body: JSON.stringify({
+							skin: {
+								id: skin.id,
+								name: skin.name,
+								fit: skin.fit,
+								fontFamily: skin.fontFamily,
+								fontSize: skin.fontSize,
+								brand: skin.brand,
+								text: skin.text,
+								createdAt: skin.createdAt
+							},
+							wallpaperData
+						})
+					});
+					const payload = await res.json().catch(() => null);
+					if (!res.ok || payload?.ok !== true || payload.skin === void 0) return false;
+					const saved = payload.skin;
+					const index = this.list.findIndex((s) => s.id === saved.id);
+					const next = this.list.slice();
+					if (index === -1) next.push(saved);
+					else next[index] = saved;
+					this.list = next;
+					if (this.activeIdValue === saved.id) this.applyStyle(saved);
+					this.publish();
+					return true;
+				} catch {
+					return false;
+				}
 			}
-			remove(id) {
+			async remove(id) {
+				try {
+					await fetch(`${API}/user-skins/delete`, {
+						method: "POST",
+						headers: { "content-type": "application/json" },
+						body: JSON.stringify({ id })
+					});
+				} catch {}
 				this.list = this.list.filter((s) => s.id !== id);
-				this.persistList();
 				if (this.activeIdValue === id) {
 					this.activeIdValue = "";
-					try {
-						localStorage.removeItem(ACTIVE_KEY);
-					} catch {}
 					this.applyStyle(null);
 				}
 				this.publish();
 			}
-			apply(id) {
+			async apply(id) {
 				this.activeIdValue = id ?? "";
 				try {
-					if (this.activeIdValue === "") localStorage.removeItem(ACTIVE_KEY);
-					else localStorage.setItem(ACTIVE_KEY, this.activeIdValue);
+					await fetch(`${API}/user-skins/active`, {
+						method: "POST",
+						headers: { "content-type": "application/json" },
+						body: JSON.stringify({ id: this.activeIdValue === "" ? null : this.activeIdValue })
+					});
 				} catch {}
 				this.applyStyle(this.find(this.activeIdValue));
 				this.publish();
+			}
+			/** Load the persisted ledger and re-apply the active skin (boot). */
+			async load() {
+				try {
+					const payload = await (await fetch(`${API}/user-skins`, { cache: "no-store" })).json().catch(() => null);
+					if (payload?.ok === true && Array.isArray(payload.skins)) {
+						this.list = payload.skins;
+						this.activeIdValue = typeof payload.active === "string" ? payload.active : "";
+						this.applyStyle(this.find(this.activeIdValue));
+						this.publish();
+					}
+				} catch {}
 			}
 			dispose() {
 				this.applyStyle(null);
@@ -2121,33 +2163,11 @@ window.__ModuleLoader__.load({
 			find(id) {
 				return this.list.find((s) => s.id === id);
 			}
-			readList() {
-				try {
-					const raw = localStorage.getItem(STORE_KEY);
-					if (raw === null) return [];
-					const parsed = JSON.parse(raw);
-					return Array.isArray(parsed) ? parsed : [];
-				} catch {
-					return [];
-				}
-			}
-			readActive() {
-				try {
-					return localStorage.getItem(ACTIVE_KEY) ?? "";
-				} catch {
-					return "";
-				}
-			}
-			persistList() {
-				try {
-					localStorage.setItem(STORE_KEY, JSON.stringify(this.list));
-				} catch {}
-			}
 			/**
 			* Inject (or update) the stylesheet that renders the user skin. A passed-in
-			* null or an emptied active id tears the look down. Before writing, any
-			* inline backdrop the active preset painted on body is dropped so the user
-			* wallpaper (stylesheet) is not overridden by the preset's CSSOM inline art.
+			* null or an emptied active id tears the look down. Any inline backdrop the
+			* active preset painted on body is dropped so the user wallpaper (the
+			* stylesheet's url) is not overridden by the preset's CSSOM inline art.
 			*/
 			applyStyle(skin) {
 				if (skin == null) {
@@ -2177,24 +2197,6 @@ window.__ModuleLoader__.load({
 					this.styleTag.remove();
 					this.styleTag = null;
 				}
-			}
-			/** Darken a #rrggbb color toward black by ratio (0..1). */
-			shadeDark(hex, ratio) {
-				const n = parseInt(hex.slice(1), 16);
-				return "#" + [
-					Math.round((n >> 16 & 255) * (1 - ratio)),
-					Math.round((n >> 8 & 255) * (1 - ratio)),
-					Math.round((n & 255) * (1 - ratio))
-				].map((c) => c.toString(16).padStart(2, "0")).join("");
-			}
-			/** Lighten a #rrggbb color toward white by ratio (0..1). */
-			shadeLight(hex, ratio) {
-				const n = parseInt(hex.slice(1), 16);
-				return "#" + [
-					Math.round((n >> 16 & 255) + (255 - (n >> 16 & 255)) * ratio),
-					Math.round((n >> 8 & 255) + (255 - (n >> 8 & 255)) * ratio),
-					Math.round((n & 255) + (255 - (n & 255)) * ratio)
-				].map((c) => c.toString(16).padStart(2, "0")).join("");
 			}
 			buildCss(skin) {
 				const fit = this.fitCss(skin.fit);
@@ -2246,6 +2248,22 @@ window.__ModuleLoader__.load({
 				out += "}";
 				out += "body[data-dsh-user-skin] [id=root]{background:transparent;}";
 				return out;
+			}
+			shadeDark(hex, ratio) {
+				const n = parseInt(hex.slice(1), 16);
+				return "#" + [
+					Math.round((n >> 16 & 255) * (1 - ratio)),
+					Math.round((n >> 8 & 255) * (1 - ratio)),
+					Math.round((n & 255) * (1 - ratio))
+				].map((c) => c.toString(16).padStart(2, "0")).join("");
+			}
+			shadeLight(hex, ratio) {
+				const n = parseInt(hex.slice(1), 16);
+				return "#" + [
+					Math.round((n >> 16 & 255) + (255 - (n >> 16 & 255)) * ratio),
+					Math.round((n >> 8 & 255) + (255 - (n >> 8 & 255)) * ratio),
+					Math.round((n & 255) + (255 - (n & 255)) * ratio)
+				].map((c) => c.toString(16).padStart(2, "0")).join("");
 			}
 			fitCss(fit) {
 				switch (fit) {

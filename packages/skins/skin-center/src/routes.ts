@@ -23,6 +23,14 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { join as joinPath } from 'node:path'
 import type { WebRoute } from '@deepseek-ai/dsh-host-webserver'
 import { currentSkin, useSkin, SKINS_DIR, listSkinDirCandidates, resolvePaths } from './skin-switch.ts'
+import {
+  deleteUserSkin,
+  listUserSkins,
+  saveUserSkin,
+  setActiveUserSkin,
+  wallpaperFilePathFor,
+  type UserSkinMeta,
+} from './user-skins-store.ts'
 
 /** Browser-facing base path of the skin-center API. */
 export const SKIN_CENTER_API_PREFIX = '/api/skin-center'
@@ -96,6 +104,31 @@ function readJsonBody(req: IncomingMessage): Promise<unknown> {
         reject(new Error('invalid-json'))
       }
     })
+    req.on('error', reject)
+  })
+}
+
+/**
+ * Read a raw request body up to a byte budget (used for the user-skin save,
+ * whose wallpaper payload exceeds the 64KB JSON-body cap).
+ * @param req - the request.
+ * @param limit - maximum accepted bytes.
+ * @returns the raw body buffer.
+ */
+function readRawBody(req: IncomingMessage, limit: number): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = []
+    let size = 0
+    req.on('data', (chunk: Buffer) => {
+      size += chunk.length
+      if (size > limit) {
+        reject(new Error('body-too-large'))
+        req.destroy()
+        return
+      }
+      chunks.push(chunk)
+    })
+    req.on('end', () => resolve(Buffer.concat(chunks)))
     req.on('error', reject)
   })
 }
@@ -247,6 +280,63 @@ function bundleRoute(): WebRoute {
   }
 }
 
+/** Map a stored skin meta to its client shape, adding the wallpaper URL. */
+function withWallpaperUrl(meta: UserSkinMeta): UserSkinMeta & { wallpaper: string } {
+  return {
+    ...meta,
+    wallpaper: meta.ext !== '' ? `${SKIN_CENTER_API_PREFIX}/user-skins/wallpaper/${meta.id}` : '',
+  }
+}
+
+/** Content type for a wallpaper file extension. */
+const WALLPAPER_CONTENT_TYPE: Record<string, string> = {
+  webp: 'image/webp',
+  jpeg: 'image/jpeg',
+  png: 'image/png',
+  gif: 'image/gif',
+}
+
+/**
+ * Serve a stored user-skin wallpaper binary (same-origin). The id is checked
+ * against the ledger, so the route cannot be walked off the wallpapers dir.
+ * @returns the prefix route (matches /api/skin-center/user-skins/wallpaper/<id>).
+ */
+function wallpaperRoute(): WebRoute {
+  const prefix = `${SKIN_CENTER_API_PREFIX}/user-skins/wallpaper`
+  return {
+    kind: 'prefix',
+    path: prefix,
+    handler: (req: IncomingMessage, res: ServerResponse): void => {
+      if (!requireMethod(req, res, 'GET')) return
+      if (!requireSameOrigin(req, res)) return
+      let id: string
+      try {
+        id = decodeURIComponent(new URL(req.url ?? '/', 'http://x').pathname.slice(prefix.length + 1))
+      } catch {
+        json(res, 400, { ok: false, error: 'invalid-skin-id' })
+        return
+      }
+      if (!/^[a-z0-9-]+$/.test(id)) {
+        json(res, 400, { ok: false, error: 'invalid-skin-id' })
+        return
+      }
+      try {
+        const path = wallpaperFilePathFor(id)
+        if (path === null) {
+          json(res, 404, { ok: false, error: 'wallpaper-not-found' })
+          return
+        }
+        const ext = path.slice(path.lastIndexOf('.') + 1).toLowerCase()
+        const type = WALLPAPER_CONTENT_TYPE[ext] ?? 'application/octet-stream'
+        res.writeHead(200, { 'content-type': type, 'cache-control': 'no-store' })
+        res.end(readFileSync(path))
+      } catch (error) {
+        json(res, 500, { ok: false, error: error instanceof Error ? error.message : String(error) })
+      }
+    },
+  }
+}
+
 /**
  * Build the skin-center route family.
  * @param deps - optional runner override (tests).
@@ -279,6 +369,66 @@ export function makeSkinCenterRoutes(deps: SkinCenterRoutesDeps = {}): WebRoute[
       active: await current(),
     })),
     bundleRoute(),
+    wallpaperRoute(),
+
+    // ── user-defined skins: on-disk persistence (wallpapers as binary files)
+    getRoute(`${SKIN_CENTER_API_PREFIX}/user-skins`, async () => {
+      const { active, skins } = listUserSkins()
+      return { ok: true, active, skins: skins.map(withWallpaperUrl) }
+    }),
+    // Save accepts a large body (wallpaper base64 exceeds the 64KB JSON cap).
+    {
+      kind: 'exact',
+      path: `${SKIN_CENTER_API_PREFIX}/user-skins/save`,
+      handler: (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+        if (!requireMethod(req, res, 'POST')) return Promise.resolve()
+        if (!requireSameOrigin(req, res)) return Promise.resolve()
+        return readRawBody(req, 20 * 1024 * 1024).then(
+          (buffer) => {
+            let payload: { skin?: Partial<UserSkinMeta>; wallpaperData?: unknown } | null
+            try {
+              payload = JSON.parse(buffer.toString('utf8')) as typeof payload
+            } catch {
+              throw new Error('invalid-json')
+            }
+            const skin = payload?.skin ?? {}
+            if (typeof skin.id !== 'string' || skin.id === '') throw new Error('invalid-skin-id')
+            let wallpaperData: string | undefined
+            if (typeof payload?.wallpaperData === 'string') wallpaperData = payload.wallpaperData
+            const record = saveUserSkin({
+              id: skin.id,
+              name: skin.name ?? '自定义皮肤',
+              fit: (skin.fit ?? 'cover') as UserSkinMeta['fit'],
+              fontFamily: (skin.fontFamily ?? 'default') as UserSkinMeta['fontFamily'],
+              fontSize: typeof skin.fontSize === 'number' ? skin.fontSize : 0,
+              brand: skin.brand ?? '#4a5fa8',
+              text: skin.text ?? '',
+              createdAt: typeof skin.createdAt === 'number' ? skin.createdAt : Date.now(),
+            }, wallpaperData)
+            return { ok: true, skin: withWallpaperUrl(record) }
+          },
+          (error) => {
+            json(res, 400, { ok: false, error: error instanceof Error ? error.message : String(error) })
+          },
+        ).then((value) => json(res, 200, value), (error) => {
+          json(res, 400, { ok: false, error: error instanceof Error ? error.message : String(error) })
+        })
+      },
+    },
+    postRoute(`${SKIN_CENTER_API_PREFIX}/user-skins/delete`, async (body) => {
+      const id = body.id
+      if (typeof id !== 'string' || id === '') throw new Error('invalid-skin-id')
+      deleteUserSkin(id)
+      return { ok: true }
+    }),
+    postRoute(`${SKIN_CENTER_API_PREFIX}/user-skins/active`, async (body) => {
+      if (body.id !== null && body.id !== undefined && typeof body.id !== 'string') {
+        throw new Error('invalid-skin-id')
+      }
+      setActiveUserSkin(typeof body.id === 'string' ? body.id : null)
+      return { ok: true }
+    }),
+
     postRoute(`${SKIN_CENTER_API_PREFIX}/apply`, async (body) => {
       const official = body.official === true
       const skin = body.skin
