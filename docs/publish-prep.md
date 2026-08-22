@@ -16,6 +16,7 @@
 | packages/dsh-task-board | @linxin666/dsh-client-ui-task-board | 0.1.1 | true |
 | packages/dsh-git-graph | @linxin666/dsh-client-ui-git-graph | 0.1.1 | true |
 | packages/dsh-pet | @linxin666/dsh-pet | 0.1.1 | true |
+| packages/dsh-whale-widget | dsh-whale-widget（vendored，MIT） | 0.2.8 | true |
 | packages/dsh-remote-web-ui | @linxin666/dsh-remote-web-ui | 0.1.1 | true |
 | packages/dsh-live-stats | @linxin666/dsh-live-stats | 0.1.1 | true |
 | packages/dsh-ssh | @linxin666/dsh-ssh | 0.1.1 | true |

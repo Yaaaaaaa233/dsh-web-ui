@@ -16,7 +16,7 @@ patchFrom:
   - ../dsh-aionui-panel
   - ../dsh-task-board
   - ../dsh-git-graph
-  - ../dsh-pet
+  - ../dsh-whale-widget
   - ../dsh-remote-web-ui
   - ../dsh-live-stats
   - ../dsh-ssh
@@ -30,7 +30,7 @@ deps:
   - ../dsh-aionui-panel
   - ../dsh-task-board
   - ../dsh-git-graph
-  - ../dsh-pet
+  - ../dsh-whale-widget
   - ../dsh-remote-web-ui
   - ../dsh-live-stats
   - ../dsh-ssh
