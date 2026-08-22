@@ -1,0 +1,22 @@
+{
+  "// purpose": "Type-checks the test files without emitting them into lib/. The build program excludes tests so the artifact stays clean; this project is standalone (no composite/references) because tests only touch the pure config model.",
+  "compilerOptions": {
+    "target": "ES2024",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "allowImportingTsExtensions": true,
+    "verbatimModuleSyntax": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "strict": true,
+    "jsx": "react-jsx",
+    "lib": ["ES2024", "DOM", "DOM.Iterable"],
+    "types": ["node"],
+    "tsBuildInfoFile": "./node_modules/.cache/tsconfig.test.tsbuildinfo"
+  },
+  "include": [
+    "src/client/model.ts",
+    "src/client/locales.ts",
+    "tests/**/*.spec.ts"
+  ]
+}
